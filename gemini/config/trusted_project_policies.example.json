@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "projects": [
+    {
+      "id": "example-app",
+      "workspace_root": "/path/to/your/workspace/example-app",
+      "match_subdirectories": false,
+      "enabled": false,
+      "allow_categories": [
+        "rm",
+        "git_discard",
+        "delete_file"
+      ],
+      "policy_text": "マージ済み feature ブランチや一時 worktree の後始末、およびワークスペース内キャッシュ削除のみ事前許可する。main / release/* ブランチ、.git / .env、ワークスペース外、staging / prod デプロイ、git push --force は常に禁止。",
+      "rule_files": []
+    }
+  ]
+}

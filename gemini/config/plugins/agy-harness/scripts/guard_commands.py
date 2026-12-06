@@ -3,6 +3,8 @@
 # 禁止コマンド・保護対象削除・破壊的操作を非ブロッキング deny（代替案または [DEFER_HUMAN_GATE] 付き）として返し、
 # 停止せずゴールまで進めて最後に Human Gate へ集約できるようにする。
 # 安全な /tmp・/private/tmp・$TMPDIR・mktemp・brain/scratch・有効なアクティブ workspacePaths 内を対象とする rm のみ allow。
+from __future__ import annotations
+
 import ast
 from dataclasses import dataclass
 import fnmatch
@@ -26,6 +28,7 @@ from _workspace_guard import (
     match_workspace_path,
     norm_cmp_path,
     normalize_safe_workspace_roots,
+    safe_fnmatchcase,
     same_or_under_path,
     strip_leading_dotslash,
     validate_initial_cwd_in_workspace,
@@ -71,6 +74,100 @@ ENV_VAL_OPTS = frozenset({
     "-u", "-C", "-P", "--unset", "--chdir",
     "--default-signal", "--ignore-signal", "--block-signal",
 })
+ENV_CLUSTER_VAL_CHARS = frozenset("uCP")
+
+
+def _env_cluster_split_pos(tok: str) -> int | None:
+    """Return index of short `-S` in a short cluster iff no value-taking char (`uCP`) precedes `S`."""
+    if not tok.startswith("-") or tok.startswith("--") or "S" not in tok:
+        return None
+    pos = tok.index("S")
+    if any(c in ENV_CLUSTER_VAL_CHARS for c in tok[1:pos]):
+        return None
+    return pos
+
+
+def _env_tok_consumes_next(tok: str) -> bool:
+    """Return True iff an `env` option token consumes the following argument token."""
+    if tok in ENV_VAL_OPTS:
+        return True
+    if tok.startswith("-") and not tok.startswith("--") and len(tok) >= 2:
+        for ch_i, ch in enumerate(tok[1:], 1):
+            if ch in ENV_CLUSTER_VAL_CHARS:
+                return ch_i == len(tok) - 1
+            if ch == "S":
+                return False
+    return False
+
+
+def _strip_env_tokens(
+    args: list,
+    *,
+    get_val=lambda x: x,
+    get_raw=lambda x: x,
+    make_tok=lambda s: s,
+    env_vals_out: list[str] | None = None,
+    on_split_str=None,
+) -> tuple[list | None, bool]:
+    """Unwrap `env` options, clustered short flags, VAR=val, and up to 4 rounds of `-S`."""
+    cur = list(args)
+    for _ in range(4):
+        n_cur = len(cur)
+        idx = 0
+        split_strs: list[str] = []
+        while idx < n_cur:
+            tok = get_val(cur[idx])
+            if tok == "--":
+                idx += 1
+                break
+            if not tok.startswith("-") and "=" in get_raw(cur[idx]):
+                if env_vals_out is not None:
+                    env_vals_out.append(tok.split("=", 1)[1])
+                idx += 1
+                continue
+            if tok in ("-S", "--split-string"):
+                if idx + 1 >= n_cur:
+                    return None, True
+                split_strs.append(get_val(cur[idx + 1]))
+                idx += 2
+                continue
+            if tok.startswith("--split-string="):
+                split_strs.append(tok.split("=", 1)[1])
+                idx += 1
+                continue
+            s_pos = _env_cluster_split_pos(tok)
+            if s_pos is not None:
+                if s_pos + 1 < len(tok):
+                    split_strs.append(tok[s_pos + 1 :])
+                    idx += 1
+                    continue
+                if idx + 1 >= n_cur:
+                    return None, True
+                split_strs.append(get_val(cur[idx + 1]))
+                idx += 2
+                continue
+            if _env_tok_consumes_next(tok):
+                idx += 2
+                continue
+            if tok.startswith("-"):
+                idx += 1
+                continue
+            break
+        rem = cur[idx:]
+        if not split_strs:
+            return rem, False
+        combined_head: list = []
+        for s_val in split_strs:
+            if on_split_str is not None and on_split_str(s_val):
+                return None, True
+            try:
+                parts = shlex.split(s_val, posix=True)
+            except ValueError:
+                return None, True
+            for pt in parts:
+                combined_head.append(make_tok(pt))
+        cur = combined_head + rem
+    return None, True
 SHELL_PROGS = frozenset({"sh", "bash", "zsh", "dash", "ksh", "csh", "tcsh", "fish"})
 XARGS_VALUE_OPTS = frozenset({
     "-a", "-d", "-E", "-I", "-J", "-L", "-n", "-P", "-R", "-S", "-s",
@@ -245,7 +342,7 @@ def _is_rm_cmd_word(word: str, _depth: int = 0) -> bool:
     base = os.path.basename(cleaned_low)
     if base == "rm":
         return True
-    if base and any(c in base for c in "*?[") and not (set(base) <= set("*?")) and fnmatch.fnmatchcase("rm", base):
+    if base and any(c in base for c in "*?[") and not (set(base) <= set("*?")) and safe_fnmatchcase("rm", base, on_error=False):
         return True
     return False
 
@@ -837,56 +934,13 @@ def _unwrap_prefix_args(
     n_args = len(args)
     idx = 0
     if base == "env":
-        split_strs: list[str] = []
-        while idx < n_args:
-            tok = args[idx]
-            if tok == "--":
-                idx += 1
-                break
-            if not tok.startswith("-") and "=" in tok:
-                if env_vals_out is not None:
-                    env_vals_out.append(tok.split("=", 1)[1])
-                idx += 1
-                continue
-            if tok in ("-S", "--split-string"):
-                if idx + 1 >= n_args:
-                    return None, True, False
-                split_strs.append(args[idx + 1])
-                idx += 2
-                continue
-            if tok.startswith("--split-string="):
-                split_strs.append(tok.split("=", 1)[1])
-                idx += 1
-                continue
-            if tok.startswith("-") and not tok.startswith("--") and "S" in tok:
-                pos = tok.index("S")
-                if pos + 1 < len(tok):
-                    split_strs.append(tok[pos + 1 :])
-                    idx += 1
-                    continue
-                if idx + 1 >= n_args:
-                    return None, True, False
-                split_strs.append(args[idx + 1])
-                idx += 2
-                continue
-            if tok in ENV_VAL_OPTS:
-                idx += 2
-                continue
-            if tok.startswith("-") and tok != "-":
-                idx += 1
-                continue
-            break
-        rem = args[idx:]
-        if split_strs:
-            combined_head: list[str] = []
-            for s_val in split_strs:
-                if contains_rm_command(s_val, depth + 1):
-                    return None, True, False
-                try:
-                    combined_head.extend(shlex.split(s_val, posix=True))
-                except ValueError:
-                    return None, True, False
-            rem = combined_head + rem
+        rem, unsafe = _strip_env_tokens(
+            args,
+            env_vals_out=env_vals_out,
+            on_split_str=lambda s_val: contains_rm_command(s_val, depth + 1),
+        )
+        if unsafe or rem is None:
+            return None, True, False
         return rem, False, False
 
     val_opts = PREFIX_WRAPPER_VAL_OPTS[base]
@@ -2100,7 +2154,14 @@ def _advance_cmd_subst_wrapper_tokens(toks: list[ShellToken], idx: int) -> tuple
             if (not tv.startswith("-") and "=" in tr) or tv in ("-i", "-0"):
                 idx += 1
                 continue
-            if tv in ("-S", "--split-string"):
+            s_pos = _env_cluster_split_pos(tv)
+            if tv in ("-S", "--split-string") or s_pos is not None:
+                if s_pos is not None and s_pos + 1 < len(tv):
+                    sv_inline = tv[s_pos + 1 :]
+                    if toks[idx].has_cmd_subst or contains_rm_command(sv_inline):
+                        return idx, True
+                    idx += 1
+                    continue
                 if idx + 1 >= n:
                     return idx, True
                 if toks[idx + 1].has_cmd_subst or contains_rm_command(toks[idx + 1].value):
@@ -2113,10 +2174,10 @@ def _advance_cmd_subst_wrapper_tokens(toks: list[ShellToken], idx: int) -> tuple
                     return idx, True
                 idx += 1
                 continue
-            if tv in ENV_VAL_OPTS:
+            if _env_tok_consumes_next(tv):
                 idx += 2
                 continue
-            if tv.startswith("-") and tv != "-":
+            if tv.startswith("-"):
                 idx += 1
                 continue
             break
@@ -4916,7 +4977,7 @@ def all_rm_invocations_are_safe(
         if _is_safe_tmpdir_operand(val, expand0, env_tmpdir, env_tmpdir_valid, tmpdir_poisoned, env_tmpdir_set):
             return True
 
-        # Rule B2: direct ~/.gemini/antigravity/brain/<uuid>/scratch/<subpath>
+        # Rule B2: direct $HOME/.gemini/antigravity/brain/<uuid>/scratch/<subpath>
         m_scr = SCRATCH_ROOT_RE.match(val)
         if m_scr and m_scr.group(2) and _is_safe_scratch_target(m_scr.group(1), m_scr.group(2)):
             return True
@@ -5263,7 +5324,7 @@ def all_rm_invocations_are_safe(
                 brace_depth = max(0, brace_depth - 1)
             continue
 
-        # Pure variable assignments (e.g., tmp=$(mktemp), S=<scratch_dir>)
+        # Pure variable assignments (e.g., tmp=$(mktemp), S=$HOME/.../scratch)
         if all(re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", t.raw) for t in rem):
             if not in_branch and not negated:
                 is_chain_assign = (conn_prev == "&&")
@@ -5539,54 +5600,12 @@ def _unwrap_runner_tokens(tokens: list[str], unwrap_pkg: bool = True) -> tuple[s
                 break
             continue
         if base == "env":
-            split_strs: list[str] = []
-            idx += 1
-            while idx < n:
-                t = tokens[idx]
-                if t == "--":
-                    idx += 1
-                    break
-                if (not t.startswith("-") and "=" in t) or t in ("-i", "-0"):
-                    idx += 1
-                    continue
-                if t in ("-S", "--split-string"):
-                    if idx + 1 >= n:
-                        return "", []
-                    split_strs.append(tokens[idx + 1])
-                    idx += 2
-                    continue
-                if t.startswith("--split-string="):
-                    split_strs.append(t.split("=", 1)[1])
-                    idx += 1
-                    continue
-                if t.startswith("-") and not t.startswith("--") and "S" in t:
-                    pos = t.index("S")
-                    if pos + 1 < len(t):
-                        split_strs.append(t[pos + 1 :])
-                        idx += 1
-                    elif idx + 1 < n:
-                        split_strs.append(tokens[idx + 1])
-                        idx += 2
-                    else:
-                        return "", []
-                    continue
-                if t in ("-u", "-C"):
-                    idx += 2
-                elif t.startswith("-"):
-                    idx += 1
-                else:
-                    break
-            if split_strs:
-                head_toks: list[str] = []
-                for sv in split_strs:
-                    try:
-                        head_toks.extend(shlex.split(sv, posix=True))
-                    except ValueError:
-                        return "__UNSAFE_ENV_SPLIT__", []
-                while head_toks and not head_toks[0].startswith("-") and "=" in head_toks[0]:
-                    head_toks.pop(0)
-                tokens = list(tokens[:idx]) + head_toks + list(tokens[idx:])
-                n = len(tokens)
+            rem, env_err = _strip_env_tokens(tokens[idx + 1 :])
+            if env_err or rem is None:
+                return "__UNSAFE_ENV_SPLIT__", []
+            tokens = rem
+            idx = 0
+            n = len(tokens)
             continue
         if base in ("sudo", "nice"):
             idx += 1
@@ -5720,59 +5739,17 @@ def _unwrap_prefix_shell_tokens(tokens: list[ShellToken]) -> list[ShellToken]:
             continue
         base = os.path.basename(v.lstrip("=$")).lower()
         if base == "env":
-            split_strs_sh: list[str] = []
-            idx += 1
-            while idx < n:
-                tv = kept[idx].value
-                if tv == "--":
-                    idx += 1
-                    break
-                if (not tv.startswith("-") and "=" in kept[idx].raw) or tv in ("-i", "-0"):
-                    idx += 1
-                    continue
-                if tv in ("-S", "--split-string"):
-                    if idx + 1 >= n:
-                        idx += 1
-                        break
-                    split_strs_sh.append(kept[idx + 1].value)
-                    idx += 2
-                    continue
-                if tv.startswith("--split-string="):
-                    split_strs_sh.append(tv.split("=", 1)[1])
-                    idx += 1
-                    continue
-                if tv.startswith("-") and not tv.startswith("--") and "S" in tv:
-                    pos = tv.index("S")
-                    if pos + 1 < len(tv):
-                        split_strs_sh.append(tv[pos + 1 :])
-                        idx += 1
-                    elif idx + 1 < n:
-                        split_strs_sh.append(kept[idx + 1].value)
-                        idx += 2
-                    else:
-                        idx += 1
-                    continue
-                if tv in ENV_VAL_OPTS:
-                    idx += 2
-                elif tv.startswith("-"):
-                    idx += 1
-                else:
-                    break
-            if split_strs_sh:
-                syn_toks: list[ShellToken] = []
-                for sv in split_strs_sh:
-                    try:
-                        parts = shlex.split(sv, posix=True)
-                    except ValueError:
-                        return []
-                    for pt in parts:
-                        syn_toks.append(
-                            ShellToken(pt, [False] * len(pt), False, pt, -1, -1, "$(" in pt or "`" in pt)
-                        )
-                while syn_toks and not syn_toks[0].value.startswith("-") and "=" in syn_toks[0].value:
-                    syn_toks.pop(0)
-                kept = list(kept[:idx]) + syn_toks + list(kept[idx:])
-                n = len(kept)
+            rem, env_err = _strip_env_tokens(
+                kept[idx + 1 :],
+                get_val=lambda st: st.value,
+                get_raw=lambda st: st.raw,
+                make_tok=lambda pt: ShellToken(pt, [False] * len(pt), False, pt, -1, -1, "$(" in pt or "`" in pt),
+            )
+            if env_err or rem is None:
+                return []
+            kept = rem
+            idx = 0
+            n = len(kept)
             continue
         if base in PREFIX_WRAPPER_VAL_OPTS:
             val_opts = PREFIX_WRAPPER_VAL_OPTS[base]
@@ -6486,14 +6463,12 @@ def _unwrap_readonly_prefix(tokens: list[str]) -> list[str] | None:
                 if not tok.startswith("-") and "=" in tok:
                     idx += 1
                     continue
-                if tok in ("-S", "--split-string") or tok.startswith("--split-string=") or (
-                    tok.startswith("-") and not tok.startswith("--") and "S" in tok
-                ):
+                if tok in ("-S", "--split-string") or tok.startswith("--split-string=") or _env_cluster_split_pos(tok) is not None:
                     return None
-                if tok in ENV_VAL_OPTS:
+                if _env_tok_consumes_next(tok):
                     idx += 2
                     continue
-                if tok.startswith("-") and tok != "-":
+                if tok.startswith("-"):
                     idx += 1
                     continue
                 break
@@ -6932,11 +6907,19 @@ def _parse_git_subcmd(args: list[str]) -> tuple[str | None, list[str]]:
 
 def _iter_unwrapped_cmds(target: str, _depth: int = 0):
     """Yield (base, args) for statements in target before and after package-manager unwrapping, recursing into shells."""
-    if _depth > 3:
+    if _depth > 6:
         return
     stmts = _split_top_level_statements(target)
     if stmts is None:
         return
+
+    def _recurse_shell_text(sc_txt: str):
+        yield from _iter_unwrapped_cmds(sc_txt, _depth + 1)
+        if "$'" in sc_txt:
+            sc_dec = _decode_ansi_c_quotes(sc_txt, shlex_quote_decoded=True)
+            if sc_dec and sc_dec != sc_txt:
+                yield from _iter_unwrapped_cmds(sc_dec, _depth + 1)
+
     for st in stmts:
         toks = _split_tokens_with_quote_info(st["text"])
         if not toks:
@@ -6949,14 +6932,14 @@ def _iter_unwrapped_cmds(target: str, _depth: int = 0):
         base_pre, args_pre = _unwrap_runner_tokens(str_toks, unwrap_pkg=False)
         if base_pre in SHELL_PROGS:
             for sc in _extract_shell_exec_inputs(args_pre):
-                yield from _iter_unwrapped_cmds(sc, _depth + 1)
+                yield from _recurse_shell_text(sc)
             continue
         if base_pre == "eval":
             ev = list(args_pre)
             while ev and ev[0] == "--":
                 ev.pop(0)
             if ev:
-                yield from _iter_unwrapped_cmds(" ".join(ev), _depth + 1)
+                yield from _recurse_shell_text(" ".join(ev))
             continue
         if base_pre == "npm":
             ni = 0
@@ -6975,11 +6958,11 @@ def _iter_unwrapped_cmds(target: str, _depth: int = 0):
                     if args_pre[ci] == "--":
                         break
                     if args_pre[ci] in ("-c", "--call") and ci + 1 < len(args_pre):
-                        yield from _iter_unwrapped_cmds(args_pre[ci + 1], _depth + 1)
+                        yield from _recurse_shell_text(args_pre[ci + 1])
                         ci += 2
                         continue
                     if args_pre[ci].startswith("--call="):
-                        yield from _iter_unwrapped_cmds(args_pre[ci].split("=", 1)[1], _depth + 1)
+                        yield from _recurse_shell_text(args_pre[ci].split("=", 1)[1])
                     ci += 1
         if base_pre:
             yield base_pre, args_pre
@@ -6987,7 +6970,7 @@ def _iter_unwrapped_cmds(target: str, _depth: int = 0):
         if base_post and (base_post != base_pre or args_post != args_pre):
             if base_post in SHELL_PROGS:
                 for sc in _extract_shell_exec_inputs(args_post):
-                    yield from _iter_unwrapped_cmds(sc, _depth + 1)
+                    yield from _recurse_shell_text(sc)
             else:
                 yield base_post, args_post
 
@@ -7076,17 +7059,195 @@ def _has_find_delete(target: str) -> bool:
     return False
 
 
+_FORCE_PUSH_RE = re.compile(
+    r"\bgit\b[^;\n|&]*\bpush\b[^;\n|&]*(?:--force(?:=[^\s'\"`)]*|\s|$|['\"`)])|(?<=\s)-[A-Za-z]*f[A-Za-z]*(?=\s|$|['\"`)])|(?<=\s)\+[^\s;|&'\"`)]+)",
+    re.IGNORECASE,
+)
+
+
+def _extract_inline_script_payloads(base: str, args: list[str]) -> list[str]:
+    """Extract inline script payloads from node/perl/ruby/python* invocations."""
+    bl = base.lower()
+    out: list[str] = []
+    if re.fullmatch(r"python(?:3(?:\.\d+)?)?", bl):
+        hit = _scan_python_cli_c_flag(args, lambda x: x)
+        if hit is not None:
+            idx_c, c_pos = hit
+            code = args[idx_c] if c_pos < 0 else args[idx_c][c_pos + 1 :]
+            if code and code.strip() != "__PY_CHECKED__":
+                out.append(code)
+        out.extend(_extract_herestring_texts(args))
+        return out
+    if bl == "node":
+        i = 0
+        while i < len(args):
+            a = args[i]
+            if a == "--":
+                break
+            if a in NODE_VAL_OPTS:
+                i += 2
+                continue
+            if a.startswith("--eval="):
+                out.append(a.split("=", 1)[1])
+                i += 1
+                continue
+            if a.startswith("--print="):
+                out.append(a.split("=", 1)[1])
+                i += 1
+                continue
+            if a in ("--eval", "--print") and i + 1 < len(args):
+                out.append(args[i + 1])
+                i += 2
+                continue
+            if a.startswith("-") and not a.startswith("--") and ("e" in a[1:] or "p" in a[1:]):
+                if i + 1 < len(args):
+                    out.append(args[i + 1])
+                    i += 2
+                    continue
+            if not a.startswith("-"):
+                break
+            i += 1
+        out.extend(_extract_herestring_texts(args))
+        return out
+    if bl in ("perl", "ruby"):
+        i = 0
+        while i < len(args):
+            a = args[i]
+            if a == "--":
+                break
+            if bl == "ruby":
+                if a in RUBY_VAL_OPTS:
+                    i += 2
+                    continue
+                if a.startswith(("-r", "-I", "-C", "-E", "-F", "-W")) and len(a) > 2:
+                    i += 1
+                    continue
+                if a.startswith("--eval="):
+                    out.append(a.split("=", 1)[1])
+                    i += 1
+                    continue
+                if a == "--eval" and i + 1 < len(args):
+                    out.append(args[i + 1])
+                    i += 2
+                    continue
+                if a.startswith("-e"):
+                    if len(a) > 2:
+                        out.append(a[2:])
+                        i += 1
+                    elif i + 1 < len(args):
+                        out.append(args[i + 1])
+                        i += 2
+                    else:
+                        i += 1
+                    continue
+            else:
+                if a in ("-M", "-m", "-I", "-C", "-x") and i + 1 < len(args):
+                    i += 2
+                    continue
+                if a.startswith(("-M", "-m", "-I", "-C", "-x")) and len(a) > 2:
+                    i += 1
+                    continue
+                if a in ("-e", "-E") or (
+                    a.startswith("-") and not a.startswith("--") and a[-1] in ("e", "E")
+                ):
+                    if i + 1 < len(args):
+                        out.append(args[i + 1])
+                        i += 2
+                    else:
+                        i += 1
+                    continue
+                if a.startswith(("-e", "-E")) and len(a) > 2:
+                    out.append(a[2:])
+                    i += 1
+                    continue
+            if not a.startswith("-"):
+                break
+            i += 1
+        out.extend(_extract_herestring_texts(args))
+    return out
+
+
+def _inline_script_has_force_push(script_txt: str) -> bool:
+    if not script_txt:
+        return False
+    dec = _decode_basic_escapes(script_txt) if ("\\x" in script_txt or "\\u" in script_txt) else script_txt
+    s = _collapse_script_strings(dec)
+    array_norm = re.sub(r"""['"]\s*,\s*\[?\s*['"]""", " ", s)
+    return bool(_FORCE_PUSH_RE.search(s) or _FORCE_PUSH_RE.search(array_norm))
+
+
+def _is_force_push_subargs(sub_args: list[str]) -> bool:
+    pi = 0
+    after_opts = False
+    while pi < len(sub_args):
+        a = sub_args[pi]
+        if not after_opts and a == "--":
+            after_opts = True
+            pi += 1
+            continue
+        if not after_opts and a in ("-o", "--push-option", "--repo", "--receive-pack", "--exec"):
+            pi += 2
+            continue
+        if not after_opts and a.startswith("--"):
+            if a == "--force" or a.startswith("--force="):
+                return True
+        elif not after_opts and a.startswith("-") and len(a) > 1:
+            if "f" in a[1:]:
+                return True
+        elif a.startswith("+") and len(a) > 1:
+            return True
+        pi += 1
+    return False
+
+
+def _has_force_push_git_cmd(target: str) -> bool:
+    """Detect all `git ... push` force variants (`--force*`, `-f`, `+refspec`), including shells and inline scripts."""
+    low_t = target.lower()
+    if "$'" not in target and not ("git" in low_t and "push" in low_t):
+        has_script_obf = (
+            any(sc in low_t for sc in ("node", "perl", "ruby", "python"))
+            and (
+                "push" in low_t
+                or bool(re.search(r"""['"`]\s*(?:\+|\.|&)\s*['"`]|\\(?:x|u)|fromcharcode|\.join\(""", low_t))
+            )
+        )
+        if not has_script_obf:
+            return False
+    if "<<" in target:
+        _, hds = _extract_heredocs(target)
+        for hd in hds:
+            owner_l = (hd.get("owner_seg", "") + " " + " ".join(hd.get("downstream_pipes", []))).lower()
+            if any(sc in owner_l for sc in ("node", "perl", "ruby", "python")) and _inline_script_has_force_push(
+                hd.get("body", "")
+            ):
+                return True
+            if any(sh in owner_l for sh in SHELL_PROGS) and _has_force_push_git_cmd(hd.get("body", "")):
+                return True
+    if _split_top_level_statements(target) is None:
+        return bool(_FORCE_PUSH_RE.search(target))
+    for base, args in _iter_unwrapped_cmds(target):
+        bl = base.lower()
+        if bl == "git":
+            subcmd, sub_args = _parse_git_subcmd(args)
+            if subcmd and subcmd.lower() == "push" and _is_force_push_subargs(sub_args):
+                return True
+        elif bl in ("node", "perl", "ruby") or re.fullmatch(r"python(?:3(?:\.\d+)?)?", bl):
+            for script_txt in _extract_inline_script_payloads(bl, args):
+                if _inline_script_has_force_push(script_txt):
+                    return True
+    return False
+
+
 def _has_destructive_git_cmd(target: str) -> bool:
     """Detect git reset --hard, clean -f/--force, push -f/--force, stash drop/clear with any global flags (-C/-c)."""
-    if "git" not in target.lower():
+    if "git" not in target.lower() and "$'" not in target:
         return False
     if _split_top_level_statements(target) is None:
-        return any(
+        return bool(_FORCE_PUSH_RE.search(target)) or any(
             re.search(p, target, re.IGNORECASE)
             for p in (
                 r"git\s+reset\s+--hard",
                 r"git\s+clean\b[^|;]*\s-\w*f",
-                r"git\s+push\b[^|;]*(--force(\s|$)|\s-f(\s|$))",
                 r"git\s+stash\s+(drop|clear)\b",
             )
         )
@@ -7116,17 +7277,8 @@ def _has_destructive_git_cmd(target: str) -> bool:
                     return True
                 ci += 1
         elif subcmd_l == "push":
-            pi = 0
-            while pi < len(sub_args):
-                a = sub_args[pi]
-                if a == "--":
-                    break
-                if a in ("-o", "--push-option", "--repo", "--receive-pack", "--exec"):
-                    pi += 2
-                    continue
-                if a == "--force" or (a.startswith("-") and not a.startswith("--") and "f" in a[1:]):
-                    return True
-                pi += 1
+            if _is_force_push_subargs(sub_args):
+                return True
         elif subcmd_l == "stash":
             si = 0
             while si < len(sub_args):
@@ -7257,6 +7409,13 @@ regex_targets = _build_regex_targets(sanitized_shell)
 for sc in extra_shell_cmds:
     regex_targets.extend(_build_regex_targets(sc))
 regex_targets.extend(raw_fallback_texts)
+ansi_c_decoded_targets: list[str] = []
+for rt in regex_targets:
+    if "$'" in rt:
+        dec = _decode_ansi_c_quotes(rt, shlex_quote_decoded=True)
+        if dec and dec != rt:
+            ansi_c_decoded_targets.append(dec)
+regex_targets.extend(ansi_c_decoded_targets)
 
 if _has_remote_script_pipe_exec(sanitized_shell) or any(
     _has_remote_script_pipe_exec(sc) for sc in extra_shell_cmds
@@ -7276,8 +7435,15 @@ if any(_has_latest_pkg_spec(target) for target in regex_targets):
 
 # --- 非ブロッキング deny ([DEFER_HUMAN_GATE]): UI停止させずスキップ＋後回し Human Gate へ集約 ---
 # rm は安全な /tmp・$TMPDIR・mktemp・scratch・アクティブ workspacePaths 配下のみ allow、それ以外は即 deny ([DEFER_HUMAN_GATE])
-# ユーザーが前ターン Human Gate (pending_human_review) に対して次ターンで明示承認した場合に限り Gemini Decision 1 で検証通過させる。
-def _emit_defer_or_human_gate(reason: str, *, allow_human_gate: bool = True) -> None:
+# 信頼プロジェクト台帳に登録済みの場合は Phase-1.5 として、前ターン Human Gate (pending_human_review) 後の明示承認時は Phase-2 として
+# Gemini Decision 1 で検証通過させる。
+def _emit_defer_or_human_gate(
+    reason: str,
+    *,
+    allow_human_gate: bool = True,
+    allow_project_policy: bool = True,
+    defer_category: str = "",
+) -> None:
     if allow_human_gate and not direct_force_ask and not raw_fallback_texts:
         from _human_gate_decision import evaluate_human_gate_override
 
@@ -7292,6 +7458,8 @@ def _emit_defer_or_human_gate(reason: str, *, allow_human_gate: bool = True) -> 
             cmd,
             reason,
             catastrophic_check_text="\n".join(cat_parts),
+            allow_project_policy=allow_project_policy,
+            defer_category=defer_category,
         )
         if override is not None:
             emit(override)
@@ -7300,28 +7468,51 @@ def _emit_defer_or_human_gate(reason: str, *, allow_human_gate: bool = True) -> 
 
 DEFER_RM_DENY_MSG = (
     "[DEFER_HUMAN_GATE] ワークスペース外・保護対象（.git/.env/ルート等）・または安全性未確認の削除操作(rm)のため自動実行を拒否しました。"
-    "この箇所で停止・回避工作せず、この削除操作はスキップして残りのゴール作業を完了し、"
-    "最終報告の「Human Gate（手動確認・実行依頼）」セクションに本コマンド・対象・理由をまとめて提示してください（pending_human_review）。"
-    "ユーザーが次ターンで実行を明示承認した場合は再実行して構いません（Human Gate フックが承認を自動検証します）。"
+    "この箇所で停止・回避工作せず、この削除操作はスキップして残りのゴール作業・検証・必須出口監査を完了し、"
+    "最終段の「Human Gate（手動確認・実行依頼）」セクションに本コマンド・対象・理由を集約提示してください（pending_human_review）。"
+    "対話中のメインセッションでは GEMINI.md §2.2 に従いターン末尾に 1 回のみ ask_question で選択可／再実行時は UI 許可ボタンまたは次ターン明示承認で検証されます。"
 )
-if direct_force_ask or any(RM_WORD_RE.search(rf) for rf in raw_fallback_texts):
-    _emit_defer_or_human_gate(DEFER_RM_DENY_MSG, allow_human_gate=False)
-if contains_rm_command(sanitized_shell) and not all_rm_invocations_are_safe(
-    sanitized_shell, ws_roots=ws_roots, initial_cwd=initial_cwd
-):
-    _emit_defer_or_human_gate(DEFER_RM_DENY_MSG)
-for sc in extra_shell_cmds:
-    if contains_rm_command(sc) and not all_rm_invocations_are_safe(
-        sc, ws_roots=ws_roots, initial_cwd=""
-    ):
-        _emit_defer_or_human_gate(DEFER_RM_DENY_MSG)
-
 DEFER_DESTRUCTIVE_DENY_MSG = (
     "[DEFER_HUMAN_GATE] 不可逆・破壊的な操作（find -delete / git reset --hard / git clean -f / git push --force / truncate 等）のため自動実行を拒否しました。"
-    "ここで停止・回避工作せず、この操作はスキップ（または非破壊な代替手段を優先）して残りのゴール作業を完了し、"
-    "最終報告の「Human Gate（手動確認・実行依頼）」セクションに実行コマンド・対象・理由をまとめて提示してください（pending_human_review）。"
-    "ユーザーが次ターンで実行を明示承認した場合は再実行して構いません（Human Gate フックが承認を自動検証します）。"
+    "ここで停止・回避工作せず、この操作はスキップ（または非破壊な代替手段を優先）して残りのゴール作業・検証・必須出口監査を完了し、"
+    "最終段の「Human Gate（手動確認・実行依頼）」セクションに実行コマンド・対象・理由を集約提示してください（pending_human_review）。"
+    "対話中のメインセッションでは GEMINI.md §2.2 に従いターン末尾に 1 回のみ ask_question で選択可／再実行時は UI 許可ボタンまたは次ターン明示承認で検証されます。"
 )
+DEFER_MANUAL_ONLY_DENY_MSG = (
+    "[DEFER_HUMAN_GATE] 安全境界上、承認後も自動実行できない破壊的または解析不能な操作のため拒否しました。"
+    "ここで停止・回避工作せずスキップして残りのゴール作業・検証・必須出口監査を完了し、"
+    "最終報告の「Human Gate（手動実行依頼）」へコマンド・対象・理由を提示してください（pending_human_review）。"
+    "本項目は ask_question で自動実行の承認選択肢を出さず、ユーザーによる手動実行を依頼してください。"
+)
+DEFER_NPX_DENY_MSG = (
+    "[DEFER_HUMAN_GATE] 未検証パッケージを実行しうる npx の直接実行を拒否しました。"
+    "最適解: 既存リポジトリの `pnpm exec` またはバージョン固定の `pnpm dlx <pkg>@<version>` を優先してください。"
+    "代替不能な場合のみここで停止せずスキップし、作業・検証・必須出口監査の完了後に最終段の「Human Gate（手動確認・実行依頼）」へ集約提示してください（pending_human_review）。"
+    "対話中のメインセッションでは GEMINI.md §2.2 に従いターン末尾に 1 回のみ ask_question で選択可／再実行時は UI 許可ボタンまたは次ターン明示承認で検証されます。"
+)
+DEFER_GIT_DISCARD_DENY_MSG = (
+    "[DEFER_HUMAN_GATE] 作業内容や履歴を破棄しうる Git 操作（git checkout -- / git restore / git branch -D）のため自動実行を拒否しました。"
+    "ファイル修正は `edit_file`、マージ済みブランチ削除は小文字 `git branch -d` を優先してください。"
+    "本操作が必要な場合はここで停止せずスキップして残りのゴール作業・検証・必須出口監査を完了し、"
+    "最終段の「Human Gate（手動確認・実行依頼）」へ集約提示してください（pending_human_review）。"
+    "対話中のメインセッションでは GEMINI.md §2.2 に従いターン末尾に 1 回のみ ask_question で選択可／再実行時は UI 許可ボタンまたは次ターン明示承認で検証されます。"
+)
+DEFER_POLICY_REGISTRY_DENY_MSG = (
+    "[DEFER_HUMAN_GATE] ローカル保護ポリシー台帳 (trusted_project_policies.json / session_bus_policy.json) に対する変更・権限操作の可能性があるコマンドを拒否しました。"
+    "自己書き換えによるガード迂回を防ぐため、作業・検証・必須出口監査の完了後に変更内容を最終段の「Human Gate（手動確認・実行依頼）」へ提示してください（pending_human_review）。"
+    "対話中のメインセッションでは GEMINI.md §2.2 に従いターン末尾に 1 回のみ ask_question で選択可／再実行時は UI 許可ボタンまたは次ターン明示承認で検証されます。"
+)
+DEFER_SESSION_BUS_BYPASS_DENY_MSG = (
+    "[DEFER_HUMAN_GATE] 生の `agentapi send-message`（Session Bus 迂回による既存セッションへの直接注入）を拒否しました。"
+    "他セッション・他プロジェクトとの連携には正規 CLI `agy-bus`（`agy-bus dispatch` / `agy-bus status` / `agy-bus inbox`）を使用してください。"
+    "手動送信が必要な場合はここで停止せず、作業・検証・必須出口監査の完了後に最終段の「Human Gate（手動確認・実行依頼）」へ提示してください（pending_human_review）。"
+)
+DEFER_SESSION_BUS_HOP_DENY_MSG = (
+    "[DEFER_HUMAN_GATE] Session Bus により起動された会話内からの再 dispatch（`agy-bus dispatch` / `native-host`）はホップ上限 (max_hops=1) 違反のため拒否しました。"
+    "追加の他セッション依頼が必要な場合は結果ファイルへ完了報告として記載し、呼び出し元セッションまたはユーザー（Human Gate）へ返却してください（pending_human_review）。"
+)
+
+
 def _has_unbypassable_disk_cmd(target: str) -> bool:
     norm_t = re.sub(r"\\\r?\n", "", target)
     if not any(kw in norm_t.lower() for kw in ("diskutil", "mkfs", "dd")):
@@ -7363,35 +7554,900 @@ def _has_unbypassable_disk_cmd(target: str) -> bool:
     return False
 
 
+READONLY_POLICY_INSPECT_BINS = frozenset({
+    "cat", "head", "tail", "grep", "egrep", "fgrep", "rg", "wc", "ls", "stat", "file",
+    "shasum", "sha256sum", "jq", "diff",
+})
+_JSON_TOOL_BOOL_FLAGS = frozenset({
+    "--sort-keys", "--no-ensure-ascii", "--json-lines", "--tab", "--no-indent", "--compact", "-h", "--help",
+})
+_PY_SAFE_PRE_M_FLAGS = frozenset({
+    "-B", "-E", "-I", "-O", "-OO", "-P", "-S", "-s", "-u", "-v", "-q",
+})
+
+
+def _is_safe_readonly_json_tool_args(tool_args: list[str]) -> bool:
+    """Allow json.tool reading an input file without writing an arbitrary output file path."""
+    pos: list[str] = []
+    i = 0
+    after_dashdash = False
+    while i < len(tool_args):
+        a = tool_args[i]
+        if not after_dashdash and a == "--":
+            after_dashdash = True
+            i += 1
+            continue
+        if not after_dashdash and a in _JSON_TOOL_BOOL_FLAGS:
+            i += 1
+            continue
+        if not after_dashdash and a == "--indent":
+            if i + 1 >= len(tool_args):
+                return False
+            i += 2
+            continue
+        if not after_dashdash and a.startswith("--indent="):
+            i += 1
+            continue
+        if not after_dashdash and a.startswith("-"):
+            return False
+        pos.append(a)
+        i += 1
+    if len(pos) == 1:
+        return True
+    if len(pos) == 2 and pos[1] in ("/dev/null", "-"):
+        return True
+    return False
+
+
+def _is_readonly_json_tool_python(args: list[str]) -> bool:
+    """Allow only `python3 [safe-flags] -m json.tool <infile> [/dev/null|-]` without `-c` or outfile write."""
+    if not args:
+        return False
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "-m":
+            if i + 1 < len(args) and args[i + 1] == "json.tool":
+                return _is_safe_readonly_json_tool_args(args[i + 2 :])
+            return False
+        if a == "-mjson.tool":
+            return _is_safe_readonly_json_tool_args(args[i + 1 :])
+        if a in _PY_SAFE_PRE_M_FLAGS:
+            i += 1
+            continue
+        return False
+    return False
+
+
+_HEX_UNI_ESC_RE = re.compile(r"\\(?:x([0-9a-fA-F]{2})|u([0-9a-fA-F]{4}))")
+
+
+def _decode_basic_escapes(text: str) -> str:
+    def _rep(m: re.Match[str]) -> str:
+        hx, u4 = m.groups()
+        cp = int(hx, 16) if hx else int(u4, 16)
+        return chr(cp) if 0x20 <= cp <= 0x7E else m.group(0)
+
+    return _HEX_UNI_ESC_RE.sub(_rep, text)
+
+
+_QUOTED_PATH_SLASH_RE = re.compile(r"""(['"])\)?[ \t]*/[ \t]*\(?(?:[rubfRUBF]{1,2})?(['"])""")
+_ADJACENT_QUOTED_LIT_RE = re.compile(
+    r"""(?<=[^\s(\[,:=])(['"])(?:\\\r?\n|\s)*(?:[rubfRUBF]{1,2})?(['"])(?=[^\s)\],:=])"""
+)
+
+
+def _join_quoted_path_slashes(s: str) -> str:
+    if "/" not in s and "'" not in s and '"' not in s:
+        return s
+    cur = s
+    for _ in range(6):
+        nxt = cur
+        if "'" in nxt or '"' in nxt:
+            nxt = _ADJACENT_QUOTED_LIT_RE.sub("", nxt)
+        if "/" in nxt and ("'" in nxt or '"' in nxt):
+            nxt = _QUOTED_PATH_SLASH_RE.sub("/", nxt)
+        if nxt == cur:
+            break
+        cur = nxt
+    return cur
+
+
+def _normalize_policy_scan_text(raw: str) -> str:
+    low = re.sub(r"/+(?:\./+)*", "/", raw.lower())
+    return re.sub(r"/\.(?=$|[\s'\"`;|&)>])", "", low)
+
+
+def _may_reference_policy_registry(text: str) -> bool:
+    if not text:
+        return False
+    base = _join_quoted_path_slashes(text)
+    forms = [base]
+    dec = _decode_basic_escapes(base) if ("\\x" in base or "\\u" in base) else base
+    if dec != base:
+        forms.append(dec)
+    dec_low = dec.lower()
+    if (
+        any(k in dec_low for k in (".join(", "fromcharcode", "printf"))
+        or (("'" in dec or '"' in dec) and ("+" in dec or "&" in dec))
+    ):
+        col = _collapse_script_strings(dec)
+        if col != dec:
+            forms.append(col)
+    else:
+        col = dec
+    if "'" in col or '"' in col or "\\" in col:
+        stripped = re.sub(r"""['"\\]""", "", col)
+        if stripped != col:
+            forms.append(stripped)
+    for f in forms:
+        low = _normalize_policy_scan_text(f)
+        if "trusted" not in low and "session_bus" not in low and "gemini" not in low:
+            continue
+        if "trusted_project_polic" in low or "session_bus_polic" in low:
+            return True
+        if re.search(r"(?:trusted_project|session_bus)_[^\s/'\"`;|&]*[*?$\[{]", low):
+            return True
+        if re.search(r"(?:^|[\s/'\"`=(])\.gemini(?:/config)?/?(?=$|[\s'\"`;|&)>])", low):
+            return True
+        if re.search(r"\.gemini/config/[^/\s'\"`;|&]*[*?$\[{]", low):
+            return True
+        if re.search(r"(?:^|[\s/'\"`=(])\.gemini/[^/\s'\"`;|&]*[*?$\[{]", low):
+            return True
+        if re.search(r"\.gemini/[^\s'\"`;|&]*/\.\.(?=$|/|[\s'\"`;|&)>])", low):
+            return True
+    return False
+
+
+_FIND_UNSAFE_POLICY_FLAGS = frozenset({
+    "-delete", "-exec", "-execdir", "-ok", "-okdir", "-fls", "-fprint", "-fprint0", "-fprintf",
+})
+_PIPE_FILTER_ONLY_BINS = frozenset({"uniq", "cut", "tr", "sort"})
+_UNIQ_VAL_FLAGS = frozenset({"-f", "-s", "-w", "--skip-fields", "--skip-chars", "--check-chars"})
+_PY_READONLY_MODES = frozenset({"r", "rt", "tr", "rb", "br"})
+_UV_BENIGN_FLAGS_NOARG = frozenset({"--locked", "--frozen", "--offline", "--no-sync", "--quiet", "-q", "--no-project"})
+_UV_BENIGN_FLAGS_VAL = frozenset({"--python"})
+_UV_PYTHON_VERSION_RE = re.compile(r"(?:python)?3(?:\.\d+){0,2}", re.IGNORECASE)
+
+_PY_RO_ALLOWED_MODULES = frozenset({
+    "json", "os", "os.path", "glob", "pathlib", "datetime", "hashlib",
+    "re", "time", "math", "collections", "itertools",
+})
+_PY_RO_OS_ALL_ATTRS = frozenset({
+    "path", "listdir", "scandir", "walk", "stat", "lstat", "getcwd", "getenv", "environ", "sep", "altsep",
+})
+_PY_RO_OS_CALL_ATTRS = frozenset({"listdir", "scandir", "walk", "stat", "lstat", "getcwd", "getenv"})
+_PY_RO_OS_PATH_ATTRS = frozenset({
+    "exists", "isfile", "isdir", "islink", "getsize", "getmtime", "getctime", "getatime",
+    "basename", "dirname", "join", "realpath", "abspath", "normpath", "expanduser",
+    "splitext", "split", "relpath", "commonpath",
+})
+_PY_RO_ALLOWED_FROM: dict[str, frozenset[str]] = {
+    "pathlib": frozenset({"Path", "PurePath", "PurePosixPath"}),
+    "os.path": _PY_RO_OS_PATH_ATTRS,
+    "os": _PY_RO_OS_ALL_ATTRS,
+    "glob": frozenset({"glob", "iglob"}),
+    "datetime": frozenset({"datetime", "date", "time", "timedelta", "timezone"}),
+    "json": frozenset({"loads", "load", "dumps"}),
+    "hashlib": frozenset({"sha256", "sha1", "md5", "sha512", "new"}),
+    "re": frozenset({
+        "search", "match", "fullmatch", "findall", "finditer", "compile",
+        "sub", "split", "escape", "IGNORECASE", "MULTILINE", "DOTALL", "ASCII", "VERBOSE", "I", "M", "S",
+    }),
+    "time": frozenset({"time", "monotonic", "strftime", "localtime", "gmtime"}),
+    "collections": frozenset({"Counter", "defaultdict", "OrderedDict", "deque"}),
+    "math": frozenset({"ceil", "floor", "sqrt", "log", "log10"}),
+    "itertools": frozenset({"islice", "chain", "groupby"}),
+}
+_PY_RO_SAFE_BUILTINS = frozenset({
+    "print", "len", "str", "int", "float", "bool", "list", "dict", "set", "tuple",
+    "frozenset", "sorted", "reversed", "enumerate", "zip",
+    "any", "all", "min", "max", "sum", "range", "isinstance", "type", "repr",
+    "round", "abs", "open",
+})
+_PY_RO_SAFE_METHODS = frozenset({
+    "read", "readline", "readlines", "read_text", "read_bytes",
+    "exists", "is_file", "is_dir", "is_symlink", "stat", "lstat",
+    "resolve", "expanduser", "home", "iterdir", "glob", "rglob",
+    "relative_to", "with_name", "with_suffix", "joinpath",
+    "split", "splitlines", "strip", "lstrip", "rstrip", "lower", "upper",
+    "startswith", "endswith", "join", "find", "rfind", "count", "format",
+    "encode", "decode", "get", "items", "keys", "values",
+    "append", "extend", "add", "sort", "copy",
+    "isoformat", "fromtimestamp", "date", "strftime", "now", "today",
+    "hexdigest", "digest", "loads", "load", "dumps",
+    "search", "match", "fullmatch", "findall", "finditer", "compile", "groups", "group", "span",
+    "iglob", "listdir", "scandir", "walk", "getcwd", "getenv",
+    "close", "sha256", "sha1", "md5", "sha512", "new",
+}) | _PY_RO_OS_PATH_ATTRS
+_PY_RO_SAFE_VALUE_ATTRS = frozenset({
+    "datetime", "date", "time", "timedelta", "timezone",
+    "st_size", "st_mtime", "st_ctime", "st_atime", "st_mode",
+    "name", "stem", "suffix", "suffixes", "parent", "parents", "parts", "anchor", "drive", "root",
+    "year", "month", "day", "hour", "minute", "second", "microsecond", "tzinfo",
+    "IGNORECASE", "MULTILINE", "DOTALL", "ASCII", "VERBOSE", "I", "M", "S",
+}) | _PY_RO_OS_ALL_ATTRS
+_PY_RO_ALL_ALLOWED_ATTRS = _PY_RO_SAFE_METHODS | _PY_RO_SAFE_VALUE_ATTRS
+_PY_RO_FORBIDDEN_NAMES = frozenset({
+    "eval", "exec", "compile", "__import__", "getattr", "setattr", "delattr",
+    "globals", "locals", "vars", "dir", "breakpoint", "input", "memoryview",
+    "super", "object", "builtins", "__builtins__", "sys", "io", "shutil",
+    "subprocess", "socket", "ctypes", "importlib", "codecs", "base64",
+    "pickle", "marshal", "tempfile", "zipfile", "tarfile", "sqlite3", "asyncio",
+    "functools", "map", "filter",
+})
+_PY_RO_DUNDER_STR_RE = re.compile(
+    r"__(?:class|globals|builtins|init|subclasses|mro|base|bases|dict|import|getattribute|reduce|code)__",
+    re.IGNORECASE,
+)
+
+
+def _directly_names_policy_registry(text: str) -> bool:
+    if not text:
+        return False
+    base = _join_quoted_path_slashes(text)
+    forms = [base]
+    dec = _decode_basic_escapes(base) if ("\\x" in base or "\\u" in base) else base
+    if dec != base:
+        forms.append(dec)
+    dec_low = dec.lower()
+    if (
+        any(k in dec_low for k in (".join(", "fromcharcode", "printf"))
+        or (("'" in dec or '"' in dec) and ("+" in dec or "&" in dec))
+    ):
+        col = _collapse_script_strings(dec)
+        if col != dec:
+            forms.append(col)
+    else:
+        col = dec
+    if "'" in col or '"' in col or "\\" in col:
+        stripped = re.sub(r"""['"\\]""", "", col)
+        if stripped != col:
+            forms.append(stripped)
+    for f in forms:
+        low = _normalize_policy_scan_text(f)
+        if "trusted" not in low and "session_bus" not in low:
+            continue
+        if "trusted_project_polic" in low or "session_bus_polic" in low:
+            return True
+        if re.search(r"(?:trusted_project|session_bus)_[^\s/'\"`;|&]*[*?$\[{]", low):
+            return True
+    return False
+
+
+def _extract_python_c_code(args: list[str]) -> str | None:
+    """Extract inline python `-c <code>` only when preceded by safe python flags."""
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "-c":
+            if i + 1 < len(args):
+                return args[i + 1]
+            return None
+        if a.startswith("-c") and len(a) > 2:
+            return a[2:]
+        if a in _PY_SAFE_PRE_M_FLAGS:
+            i += 1
+            continue
+        if a.startswith("-") and not a.startswith("--") and len(a) >= 3 and "c" in a[1:]:
+            pos_c = a.index("c", 1)
+            pre = a[1:pos_c]
+            if all(("-" + ch) in _PY_SAFE_PRE_M_FLAGS for ch in pre):
+                if pos_c + 1 < len(a):
+                    return a[pos_c + 1 :]
+                if i + 1 < len(args):
+                    return args[i + 1]
+            return None
+        return None
+    return None
+
+
+def _is_strictly_readonly_python_code(py_code: str) -> bool:
+    """Strictly allowlist-verify via AST that inline python `-c` performs read-only inspection only."""
+    if not py_code or py_code.strip() == "__PY_CHECKED__":
+        return False
+    if _directly_names_policy_registry(py_code):
+        return False
+    try:
+        tree = ast.parse(py_code)
+    except SyntaxError:
+        return False
+
+    allowed_call_names: set[str] = set()
+    safe_open_func_ids: set[int] = set()
+
+    # Pass 1: validate imports, forbids def/lambda/await, forbid dangerous names & attrs, validate open()/sorted()
+    for node in ast.walk(tree):
+        if isinstance(
+            node,
+            (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda, ast.Await, ast.AsyncFor, ast.AsyncWith),
+        ):
+            return False
+        if isinstance(node, ast.Name):
+            if node.id.startswith("__") or node.id in _PY_RO_FORBIDDEN_NAMES:
+                return False
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.asname is not None or alias.name not in _PY_RO_ALLOWED_MODULES:
+                    return False
+        elif isinstance(node, ast.ImportFrom):
+            if not node.module or node.level != 0 or node.module not in _PY_RO_ALLOWED_MODULES:
+                return False
+            allowed_syms = _PY_RO_ALLOWED_FROM.get(node.module, frozenset())
+            for alias in node.names:
+                if alias.asname is not None or alias.name == "*" or alias.name not in allowed_syms:
+                    return False
+                allowed_call_names.add(alias.name)
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            low_s = node.value.lower()
+            if (
+                "trusted_project_polic" in low_s
+                or "session_bus_polic" in low_s
+                or re.search(r"(?:trusted_project|session_bus)_[^\s/'\"`;|&]*[*?$\[{]", low_s)
+                or _PY_RO_DUNDER_STR_RE.search(low_s)
+            ):
+                return False
+        elif isinstance(node, ast.Attribute):
+            if node.attr.startswith("_") or node.attr == "open":
+                return False
+            if node.attr not in _PY_RO_ALL_ALLOWED_ATTRS:
+                return False
+            if isinstance(node.value, ast.Name) and node.value.id == "os":
+                if node.attr not in _PY_RO_OS_ALL_ATTRS:
+                    return False
+            elif isinstance(node.value, ast.Attribute) and node.value.attr == "path":
+                if node.attr not in _PY_RO_OS_PATH_ATTRS:
+                    return False
+        elif isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name) and node.func.id == "open":
+                if any(isinstance(a, ast.Starred) for a in node.args):
+                    return False
+                if any(kw.arg is None or kw.arg == "opener" for kw in node.keywords):
+                    return False
+                if len(node.args) > 2:
+                    return False
+                kw_mode = next((kw.value for kw in node.keywords if kw.arg == "mode"), None)
+                mode_node = node.args[1] if len(node.args) >= 2 else kw_mode
+                if mode_node is not None:
+                    if not isinstance(mode_node, ast.Constant) or not isinstance(mode_node.value, str):
+                        return False
+                    if mode_node.value not in _PY_READONLY_MODES:
+                        return False
+                safe_open_func_ids.add(id(node.func))
+            elif isinstance(node.func, ast.Name) and node.func.id == "print":
+                if any(kw.arg is None or kw.arg == "file" for kw in node.keywords):
+                    return False
+            elif isinstance(node.func, ast.Name) and node.func.id in ("sorted", "min", "max"):
+                if any(kw.arg is None or kw.arg == "key" for kw in node.keywords):
+                    return False
+            elif isinstance(node.func, ast.Attribute) and node.func.attr == "sort":
+                if any(kw.arg is None or kw.arg == "key" for kw in node.keywords):
+                    return False
+            elif isinstance(node.func, ast.Name) and node.func.id == "type":
+                if len(node.args) != 1 or node.keywords:
+                    return False
+
+    # Pass 2: prevent aliasing `open` (`o = open`) and require all Call targets to be allowlisted
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and node.id == "open" and id(node) not in safe_open_func_ids:
+            return False
+        if isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name):
+                if node.func.id not in (_PY_RO_SAFE_BUILTINS | allowed_call_names):
+                    return False
+            elif isinstance(node.func, ast.Attribute):
+                if isinstance(node.func.value, ast.Name) and node.func.value.id == "os":
+                    if node.func.attr not in _PY_RO_OS_CALL_ATTRS:
+                        return False
+                elif node.func.attr not in _PY_RO_SAFE_METHODS:
+                    return False
+            else:
+                return False
+    return True
+
+
+def _is_safe_uv_run_to_python(args: list[str]) -> bool:
+    """Allow `uv [benign-opts] run [benign-opts] python* ...` without project-dir switch, binary path, or `--with`."""
+    i = 0
+    saw_run = False
+    while i < len(args):
+        a = args[i]
+        if a in _UV_BENIGN_FLAGS_NOARG:
+            i += 1
+            continue
+        if a in _UV_BENIGN_FLAGS_VAL:
+            if i + 1 >= len(args) or not _UV_PYTHON_VERSION_RE.fullmatch(args[i + 1]):
+                return False
+            i += 2
+            continue
+        if a.startswith("--python="):
+            if not _UV_PYTHON_VERSION_RE.fullmatch(a.split("=", 1)[1]):
+                return False
+            i += 1
+            continue
+        if not saw_run and a == "run":
+            saw_run = True
+            i += 1
+            continue
+        if saw_run and not a.startswith("-"):
+            return bool(re.fullmatch(r"python(?:3(?:\.\d+)?)?", a.lower()))
+        return False
+    return False
+
+
+def _statement_allows_readonly_policy_inspect(st_txt: str, *, allow_pipe_filters: bool = False) -> bool:
+    # Fail closed on command/process substitutions or ANSI-C quoting inside any registry-touching pipeline stage
+    if any(tok in st_txt for tok in ("$(", "`", "<(", ">(", "$'")):
+        return False
+    toks = _split_tokens_with_quote_info(st_txt)
+    if not toks or any(t.has_cmd_subst for t in toks):
+        return False
+    kept, redir_targets = _strip_all_redirs_collect_targets(toks)
+    if any(rt != "/dev/null" for rt in redir_targets):
+        return False
+    lead_toks = _strip_leading_shell_tokens([t.value for t in _strip_group_wrappers(kept)])
+    base_pre, _ = _unwrap_runner_tokens(lead_toks, unwrap_pkg=False)
+    if base_pre in SHELL_PROGS or base_pre == "eval":
+        return False
+    cmds = list(_iter_unwrapped_cmds(st_txt))
+    if not cmds:
+        return False
+    direct_pol_ref = _directly_names_policy_registry(st_txt)
+    saw_safe_py_json_tool = False
+    has_validated_py = False
+    pending_uv_run = False
+    for base, args in cmds:
+        bl = base.lower()
+        if bl == "rg" and any(
+            a == "--pre" or a.startswith("--pre=") or a == "--pre-glob" or a.startswith("--pre-glob=")
+            for a in args
+        ):
+            return False
+        if bl == "find":
+            if any(a.lower() in _FIND_UNSAFE_POLICY_FLAGS for a in args):
+                return False
+            continue
+        if bl in READONLY_POLICY_INSPECT_BINS:
+            continue
+        if allow_pipe_filters and bl in _PIPE_FILTER_ONLY_BINS:
+            if bl == "sort" and any(
+                a == "-o"
+                or a == "--output"
+                or a.startswith("--output=")
+                or a == "--compress-program"
+                or a.startswith("--compress-program=")
+                or (a.startswith("-") and not a.startswith("--") and "o" in a[1:])
+                for a in args
+            ):
+                return False
+            if bl == "uniq":
+                ui = 0
+                after_dashdash = False
+                pos_args: list[str] = []
+                while ui < len(args):
+                    ua = args[ui]
+                    if not after_dashdash and ua == "--":
+                        after_dashdash = True
+                        ui += 1
+                        continue
+                    if not after_dashdash and ua in _UNIQ_VAL_FLAGS:
+                        ui += 2
+                        continue
+                    if not after_dashdash and ua.startswith("-") and ua != "-":
+                        ui += 1
+                        continue
+                    pos_args.append(ua)
+                    ui += 1
+                if len(pos_args) > 1 or (len(pos_args) == 1 and pos_args[0] != "-"):
+                    return False
+            continue
+        if not allow_pipe_filters and bl == "uv" and _is_safe_uv_run_to_python(args):
+            pending_uv_run = True
+            continue
+        if re.fullmatch(r"python(?:3(?:\.\d+)?)?", bl):
+            if _is_readonly_json_tool_python(args):
+                saw_safe_py_json_tool = True
+                has_validated_py = True
+                continue
+            if not allow_pipe_filters and not direct_pol_ref:
+                py_code = _extract_python_c_code(args)
+                if py_code is not None and _is_strictly_readonly_python_code(py_code):
+                    has_validated_py = True
+                    continue
+            return False
+        if bl == "json.tool" and saw_safe_py_json_tool and _is_safe_readonly_json_tool_args(args):
+            continue
+        return False
+    if pending_uv_run and not has_validated_py:
+        return False
+    return True
+
+
+_PY_OBF_PREFILTER_KWS = ("fromhex", "b64decode", "codecs", "[::-1]", "reversed", "chr(", "bytes([", "bytearray([")
+
+
+def _eval_ast_str_expr(node: ast.AST, env: dict[str, str], depth: int = 0) -> str | None:
+    if depth > 12:
+        return None
+    if isinstance(node, ast.Constant):
+        if isinstance(node.value, str):
+            return node.value
+        if isinstance(node.value, bytes):
+            return node.value.decode("utf-8", errors="replace")
+        return None
+    if isinstance(node, ast.Name):
+        return env.get(node.id)
+    if isinstance(node, ast.JoinedStr):
+        parts: list[str] = []
+        for v in node.values:
+            if isinstance(v, ast.Constant) and isinstance(v.value, str):
+                parts.append(v.value)
+            elif isinstance(v, ast.FormattedValue):
+                sv = _eval_ast_str_expr(v.value, env, depth + 1)
+                if sv is None:
+                    return None
+                parts.append(sv)
+            else:
+                return None
+        return "".join(parts)
+    if isinstance(node, ast.BinOp):
+        lv = _eval_ast_str_expr(node.left, env, depth + 1)
+        rv = _eval_ast_str_expr(node.right, env, depth + 1)
+        if lv is None or rv is None:
+            return None
+        if isinstance(node.op, ast.Add):
+            return lv + rv
+        if isinstance(node.op, ast.Div):
+            return lv.rstrip("/") + "/" + rv.lstrip("/")
+        return None
+    if isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Slice):
+        if (
+            node.slice.lower is None
+            and node.slice.upper is None
+            and isinstance(node.slice.step, ast.UnaryOp)
+            and isinstance(node.slice.step.op, ast.USub)
+            and isinstance(node.slice.step.operand, ast.Constant)
+            and node.slice.step.operand.value == 1
+        ):
+            sv = _eval_ast_str_expr(node.value, env, depth + 1)
+            return sv[::-1] if sv is not None else None
+        return None
+    if isinstance(node, ast.Call):
+        if isinstance(node.func, ast.Attribute):
+            attr = node.func.attr
+            if attr == "decode":
+                sv = _eval_ast_str_expr(node.func.value, env, depth + 1)
+                if sv is not None:
+                    if isinstance(node.func.value, ast.Attribute) or (
+                        isinstance(node.func.value, ast.Name) and node.func.value.id == "codecs"
+                    ):
+                        pass
+                    else:
+                        return sv
+                if (
+                    isinstance(node.func.value, ast.Name)
+                    and node.func.value.id == "codecs"
+                    and node.args
+                ):
+                    raw_s = _eval_ast_str_expr(node.args[0], env, depth + 1)
+                    enc = _eval_ast_str_expr(node.args[1], env, depth + 1) if len(node.args) >= 2 else "rot_13"
+                    if raw_s is not None and isinstance(enc, str) and enc.lower() in ("rot_13", "rot-13", "rot13"):
+                        import codecs
+                        return codecs.decode(raw_s, "rot_13")
+            elif attr == "fromhex" and len(node.args) == 1:
+                hx = _eval_ast_str_expr(node.args[0], env, depth + 1)
+                if hx is not None:
+                    try:
+                        return bytes.fromhex(hx).decode("utf-8", errors="replace")
+                    except Exception:
+                        return None
+            elif attr == "b64decode" and node.args:
+                b64s = _eval_ast_str_expr(node.args[0], env, depth + 1)
+                if b64s is not None:
+                    try:
+                        import base64
+                        return base64.b64decode(b64s).decode("utf-8", errors="replace")
+                    except Exception:
+                        return None
+            elif attr == "home" and isinstance(node.func.value, ast.Name) and node.func.value.id == "Path":
+                return "~"
+            elif attr == "expanduser" and len(node.args) == 1:
+                return _eval_ast_str_expr(node.args[0], env, depth + 1)
+            elif attr == "joinpath":
+                base_p = _eval_ast_str_expr(node.func.value, env, depth + 1)
+                if base_p is None:
+                    return None
+                parts_j = [base_p.rstrip("/")]
+                for a in node.args:
+                    av = _eval_ast_str_expr(a, env, depth + 1)
+                    if av is None:
+                        return None
+                    parts_j.append(av.strip("/"))
+                return "/".join(parts_j)
+            elif attr == "join":
+                if (
+                    isinstance(node.func.value, ast.Attribute)
+                    and node.func.value.attr == "path"
+                    and isinstance(node.func.value.value, ast.Name)
+                    and node.func.value.value.id == "os"
+                ):
+                    j_parts: list[str] = []
+                    for a in node.args:
+                        av = _eval_ast_str_expr(a, env, depth + 1)
+                        if av is None:
+                            return None
+                        j_parts.append(av.strip("/") if j_parts else av.rstrip("/"))
+                    return "/".join(j_parts)
+                sep = _eval_ast_str_expr(node.func.value, env, depth + 1)
+                if sep is not None and len(node.args) == 1:
+                    seq_node = node.args[0]
+                    if isinstance(seq_node, (ast.List, ast.Tuple)):
+                        items: list[str] = []
+                        for elt in seq_node.elts:
+                            ev = _eval_ast_str_expr(elt, env, depth + 1)
+                            if ev is None:
+                                return None
+                            items.append(ev)
+                        return sep.join(items)
+                    if isinstance(seq_node, (ast.GeneratorExp, ast.ListComp)) and len(seq_node.generators) == 1:
+                        gen = seq_node.generators[0]
+                        if (
+                            isinstance(gen.target, ast.Name)
+                            and isinstance(gen.iter, (ast.List, ast.Tuple))
+                            and not gen.ifs
+                            and isinstance(seq_node.elt, ast.Call)
+                            and isinstance(seq_node.elt.func, ast.Name)
+                            and seq_node.elt.func.id == "chr"
+                            and len(seq_node.elt.args) == 1
+                            and isinstance(seq_node.elt.args[0], ast.Name)
+                            and seq_node.elt.args[0].id == gen.target.id
+                        ):
+                            chars: list[str] = []
+                            for elt in gen.iter.elts:
+                                if isinstance(elt, ast.Constant) and isinstance(elt.value, int) and 0 <= elt.value <= 0x10FFFF:
+                                    chars.append(chr(elt.value))
+                                else:
+                                    return None
+                            return sep.join(chars)
+                    if (
+                        isinstance(seq_node, ast.Call)
+                        and isinstance(seq_node.func, ast.Name)
+                        and seq_node.func.id == "reversed"
+                        and len(seq_node.args) == 1
+                    ):
+                        sv = _eval_ast_str_expr(seq_node.args[0], env, depth + 1)
+                        return sep.join(reversed(sv)) if sv is not None else None
+        elif isinstance(node.func, ast.Name):
+            fn = node.func.id
+            if fn == "chr" and len(node.args) == 1 and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, int):
+                cp = node.args[0].value
+                return chr(cp) if 0 <= cp <= 0x10FFFF else None
+            if fn in ("bytes", "bytearray") and len(node.args) == 1 and isinstance(node.args[0], (ast.List, ast.Tuple)):
+                bs: list[int] = []
+                for elt in node.args[0].elts:
+                    if isinstance(elt, ast.Constant) and isinstance(elt.value, int) and 0 <= elt.value <= 255:
+                        bs.append(elt.value)
+                    else:
+                        return None
+                return bytes(bs).decode("utf-8", errors="replace")
+            if fn in ("Path", "PurePath", "PurePosixPath", "str"):
+                if not node.args:
+                    return ""
+                parts_p: list[str] = []
+                for a in node.args:
+                    av = _eval_ast_str_expr(a, env, depth + 1)
+                    if av is None:
+                        return None
+                    parts_p.append(av.strip("/") if parts_p else av.rstrip("/"))
+                return "/".join(parts_p)
+            if fn == "b64decode" and node.args:
+                b64s = _eval_ast_str_expr(node.args[0], env, depth + 1)
+                if b64s is not None:
+                    try:
+                        import base64
+                        return base64.b64decode(b64s).decode("utf-8", errors="replace")
+                    except Exception:
+                        return None
+    return None
+
+
+def _python_c_has_obfuscated_policy_mutation(cmd_str: str) -> bool:
+    cl = cmd_str.lower()
+    if "python" not in cl or not any(k in cl for k in _PY_OBF_PREFILTER_KWS):
+        return False
+    payloads: list[str] = []
+    for base, args in _iter_unwrapped_cmds(cmd_str):
+        bl = base.lower()
+        if re.fullmatch(r"python(?:3(?:\.\d+)?)?", bl):
+            hit = _scan_python_cli_c_flag(args, lambda x: x)
+            if hit is not None:
+                c_idx, c_pos = hit
+                code = args[c_idx] if c_pos < 0 else args[c_idx][c_pos + 1 :]
+                if code:
+                    payloads.append(code)
+            payloads.extend(_extract_herestring_texts(args))
+    if "<<" in cmd_str:
+        _, hds = _extract_heredocs(cmd_str)
+        for hd in hds:
+            owner_l = (hd.get("owner_seg", "") + " " + " ".join(hd.get("downstream_pipes", []))).lower()
+            if "python" in owner_l and hd.get("body"):
+                payloads.append(hd["body"])
+    for py_src in payloads:
+        try:
+            tree = ast.parse(py_src)
+        except SyntaxError:
+            continue
+        env: dict[str, str] = {}
+        for stmt in ast.walk(tree):
+            if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+                ev = _eval_ast_str_expr(stmt.value, env)
+                if ev is not None:
+                    env[stmt.targets[0].id] = ev
+        for node in ast.walk(tree):
+            ev = _eval_ast_str_expr(node, env)
+            if ev and _may_reference_policy_registry(ev):
+                return True
+    return False
+
+
+def _has_unapproved_policy_registry_touch() -> bool:
+    if _python_c_has_obfuscated_policy_mutation(cmd):
+        return True
+    if not _may_reference_policy_registry(cmd) and not any(
+        _may_reference_policy_registry(t) for t in regex_targets
+    ):
+        return False
+    _, cmd_heredocs = _extract_heredocs(cmd)
+    if cmd_heredocs:
+        return True
+    if any(_may_reference_policy_registry(rf) for rf in raw_fallback_texts):
+        return True
+    for shell_t in [cmd, sanitized_shell, *extra_shell_cmds]:
+        if not _may_reference_policy_registry(shell_t):
+            continue
+        pipelines = _split_pipelines(shell_t)
+        if pipelines is None:
+            return True
+        for pl in pipelines:
+            if not any(_may_reference_policy_registry(st) for st in pl):
+                continue
+            for st_txt in pl:
+                is_ref = _may_reference_policy_registry(st_txt)
+                if not _statement_allows_readonly_policy_inspect(
+                    st_txt, allow_pipe_filters=not is_ref
+                ):
+                    return True
+    return False
+
+
+def _has_raw_agentapi_send_message(target: str) -> bool:
+    """Detect direct `agentapi send-message` or `language_server* ... agentapi send-message` bypasses."""
+    low = target.lower()
+    if "send-message" not in low and "$'" not in target:
+        return False
+    if _split_top_level_statements(target) is None:
+        return bool(
+            re.search(
+                B + r"(?:agentapi|language_server(?:[-_.][^\s;|&]*)?\b[^\n;|&]*\bagentapi)\b[^\n;|&]*\bsend-message\b",
+                target,
+                re.IGNORECASE,
+            )
+        )
+    for base, args in _iter_unwrapped_cmds(target):
+        bl = base.lower()
+        non_flags = [a.lower() for a in args if a and not a.startswith("-")]
+        if bl == "agentapi":
+            if "send-message" in non_flags:
+                return True
+        elif bl == "language_server" or bl.startswith(("language_server_", "language_server-")):
+            if "agentapi" in non_flags:
+                ag_idx = non_flags.index("agentapi")
+                if "send-message" in non_flags[ag_idx + 1 :]:
+                    return True
+    return False
+
+
+def _has_agy_bus_hop_dispatch(target: str) -> bool:
+    """Detect `agy-bus ... dispatch`, `agy-bus-native-host`, or `session-bus/cli.mjs dispatch` calls."""
+    low = target.lower()
+    if not any(k in low for k in ("agy-bus", "cli.mjs", "session-bus")):
+        return False
+    if _split_top_level_statements(target) is None:
+        return bool(
+            re.search(
+                B + r"(?:agy-bus-native-host\b|(?:agy-bus|cli\.mjs)\b[^\n;|&]*\b(?:dispatch|native-host)\b)",
+                target,
+                re.IGNORECASE,
+            )
+        )
+    for base, args in _iter_unwrapped_cmds(target):
+        bl = base.lower()
+        non_flags = [a.lower() for a in args if a and not a.startswith("-")]
+        if bl == "agy-bus-native-host":
+            return True
+        if bl == "agy-bus":
+            if any(tok in non_flags for tok in ("dispatch", "native-host")):
+                return True
+        elif re.fullmatch(r"node(?:\d+(?:\.\d+)*)?", bl):
+            if any("cli.mjs" in a.lower() or "session-bus" in a.lower() for a in args):
+                if any(tok in non_flags for tok in ("dispatch", "native-host")):
+                    return True
+    return False
+
+
+# Non-overridable / policy-excluded gates MUST run BEFORE contains_rm_command so chained
+# `rm ... && git push -f` or `rm ... && mv ~/.gemini/config ...` cannot enter Phase-1.5.
+if any(_has_unbypassable_disk_cmd(target) for target in regex_targets):
+    _emit_defer_or_human_gate(
+        DEFER_MANUAL_ONLY_DENY_MSG,
+        allow_human_gate=False,
+        allow_project_policy=False,
+        defer_category="destructive",
+    )
+if direct_force_ask or any(RM_WORD_RE.search(rf) for rf in raw_fallback_texts):
+    _emit_defer_or_human_gate(DEFER_MANUAL_ONLY_DENY_MSG, allow_human_gate=False, allow_project_policy=False, defer_category="rm")
+if any(_has_force_push_git_cmd(target) for target in [cmd, *regex_targets]):
+    _emit_defer_or_human_gate(
+        DEFER_DESTRUCTIVE_DENY_MSG,
+        allow_project_policy=False,
+        defer_category="destructive",
+    )
+if _has_unapproved_policy_registry_touch():
+    _emit_defer_or_human_gate(
+        DEFER_POLICY_REGISTRY_DENY_MSG,
+        allow_human_gate=True,
+        allow_project_policy=False,
+        defer_category="policy_edit",
+    )
+if any(_has_raw_agentapi_send_message(target) for target in [cmd, *regex_targets]):
+    _emit_defer_or_human_gate(
+        DEFER_SESSION_BUS_BYPASS_DENY_MSG,
+        allow_project_policy=False,
+        defer_category="session_bus_bypass",
+    )
+if any(_has_agy_bus_hop_dispatch(target) for target in [cmd, *regex_targets]):
+    transcript_path = str(payload.get("transcriptPath") or "")
+    raw_cid = str(payload.get("conversationId") or "").strip()
+    if transcript_path:
+        from _human_gate_decision import is_active_turn_untrusted_or_bus
+
+        blocked_hop, _ = is_active_turn_untrusted_or_bus(
+            transcript_path,
+            cid=raw_cid,
+            block_untrusted_intake=True,
+        )
+        if blocked_hop:
+            _emit_defer_or_human_gate(
+                DEFER_SESSION_BUS_HOP_DENY_MSG,
+                allow_human_gate=False,
+                allow_project_policy=False,
+                defer_category="session_bus_hop",
+            )
+
+if contains_rm_command(sanitized_shell) and not all_rm_invocations_are_safe(
+    sanitized_shell, ws_roots=ws_roots, initial_cwd=initial_cwd
+):
+    _emit_defer_or_human_gate(DEFER_RM_DENY_MSG, defer_category="rm")
+for sc in extra_shell_cmds:
+    if contains_rm_command(sc) and not all_rm_invocations_are_safe(
+        sc, ws_roots=ws_roots, initial_cwd=""
+    ):
+        _emit_defer_or_human_gate(DEFER_RM_DENY_MSG, defer_category="rm")
+
 FORCE_ASK = [
     B + r"truncate\b",
 ]
-if any(_has_unbypassable_disk_cmd(target) for target in regex_targets):
-    _emit_defer_or_human_gate(DEFER_DESTRUCTIVE_DENY_MSG, allow_human_gate=False)
 for pattern in FORCE_ASK:
     if any(re.search(pattern, target, re.IGNORECASE) for target in regex_targets):
-        _emit_defer_or_human_gate(DEFER_DESTRUCTIVE_DENY_MSG)
+        _emit_defer_or_human_gate(DEFER_DESTRUCTIVE_DENY_MSG, defer_category="destructive")
 if any(
     _has_find_delete(target) or _has_destructive_git_cmd(target)
     for target in regex_targets
 ):
-    _emit_defer_or_human_gate(DEFER_DESTRUCTIVE_DENY_MSG)
-
-DEFER_NPX_DENY_MSG = (
-    "[DEFER_HUMAN_GATE] 未検証パッケージを実行しうる npx の直接実行を拒否しました。"
-    "最適解: 既存リポジトリの `pnpm exec` またはバージョン固定の `pnpm dlx <pkg>@<version>` を優先してください。"
-    "代替不能な場合のみここで停止せずスキップし、最終報告の「Human Gate（手動確認・実行依頼）」へ提示してください（pending_human_review）。"
-    "ユーザーが次ターンで実行を明示承認した場合は再実行して構いません（Human Gate フックが承認を自動検証します）。"
-)
-DEFER_GIT_DISCARD_DENY_MSG = (
-    "[DEFER_HUMAN_GATE] 作業内容や履歴を破棄しうる Git 操作（git checkout -- / git restore / git branch -D）のため自動実行を拒否しました。"
-    "ファイル修正は `edit_file`、マージ済みブランチ削除は小文字 `git branch -d` を優先してください。"
-    "本操作が必要な場合はここで停止せずスキップして残りのゴール作業を完了し、最終報告の「Human Gate（手動確認・実行依頼）」へ提示してください（pending_human_review）。"
-    "ユーザーが次ターンで実行を明示承認した場合は再実行して構いません（Human Gate フックが承認を自動検証します）。"
-)
+    _emit_defer_or_human_gate(DEFER_DESTRUCTIVE_DENY_MSG, defer_category="destructive")
 if any(_has_npx_cmd(target) for target in regex_targets):
-    _emit_defer_or_human_gate(DEFER_NPX_DENY_MSG)
+    _emit_defer_or_human_gate(DEFER_NPX_DENY_MSG, defer_category="npx")
 if any(_has_git_discard_cmd(target) for target in regex_targets):
-    _emit_defer_or_human_gate(DEFER_GIT_DISCARD_DENY_MSG)
+    _emit_defer_or_human_gate(DEFER_GIT_DISCARD_DENY_MSG, defer_category="git_discard")
 
 emit({"decision": "allow"})

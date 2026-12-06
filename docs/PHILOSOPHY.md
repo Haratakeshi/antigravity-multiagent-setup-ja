@@ -1,51 +1,57 @@
 # 設計思想とアーキテクチャ解説 (Philosophy)
 
-本ドキュメントでは、`antigravity-multiagent-setup-ja` がなぜこのルール体系・フック・サブエージェント構成を採っているのか、その背後にある設計思想を解説します。
+本ドキュメントでは、`antigravity-multiagent-setup-ja`（v2.0）がなぜこの軽量ルール体系・機械的フック・オンデマンド専門サブエージェント・人間参加型ガバナンスを採用しているのか、その背後にある設計思想を解説します。
 
 ---
 
-## 1. なぜ「心がけ」ではなく「検証可能なプロトコル」なのか
+## 1. なぜ「心がけ」でも「ルール肥大」でもなく「軽量規律 × 厳密契約」なのか
 
-LLM エージェントに「丁寧に実装してください」「バグがないかよく確認してください」と抽象的な指示を与えても、コンテキストが長くなるにつれて（Context Decay）、以下の失敗モードが必ず発生します：
+LLM エージェントの運用を続けると、初期の典型的な失敗モードに加えて **「ルール・ツール・サブエージェントの肥大化そのものによる劣化」** が発生します：
 
-1. **誤前提の無検証受容**: ユーザーの質問文や古い設計書に含まれる誤った前提（「関数 X が原因だと思う」等）を検証せずに突き進む。
-2. **認知的閉鎖（Premature Closure）**: 最初に1つもっともらしい原因やファイルを見つけた瞬間に探索を打ち切り、並行して動いている別モジュールや別バージョンの存在を見落とす。
-3. **テスト通過のためのプロダクション・テスト汚染**: テストが落ちたとき、アプリの真因を直す代わりにテストを `.skip` したり、実装の誤った出力をそのまま期待値にコピーして「テスト通過」と報告する。
-4. **3ストライク固着（視野狭窄ループ）**: 同じ仮説のまま微修正を3回、4回と繰り返し、コードを複雑化させながら泥沼にはまる。
-5. **コンテキスト汚染と逐次ループによる遅延（Context & Latency Inflation）**: テストの数百行の生ログを親スレッドに流し込んだり、上位推論モデルで1ファイルずつ `view_file` を繰り返したり、毎ステップ冗長な定型文を出力することで、トークンと待ち時間が爆発する。
+1. **誤前提の無検証受容**: 指示や古い設計書に含まれる誤前提を検証せず突き進む。
+2. **認知的閉鎖（Premature Closure）**: 最初に1つ辻褄が合う発見をした瞬間に探索を打ち切り、別モジュールや契約断裂を見落とす。
+3. **テスト通過のための汚染**: テストが落ちたときアプリの真因を直さず `.skip` や恒真アサーションでごまかす。
+4. **3ストライク固着（視野狭窄ループ）**: 同じ仮説で微修正を3回以上繰り返し泥沼化する。
+5. **コンテキスト肥大とルール追放（Rule Eviction）**: 常駐ルールや常駐サブエージェントを増やしすぎると、Antigravity のルール予算（`defaultRulesBudget`: 約 20,000 トークン）を超過し、最上位の `~/.gemini/GEMINI.md` 自体がシステムプロンプトから自動追放（パス参照へ降格）されて規律が効かなくなる。
+6. **過剰な確認ダイアログ停止 vs 無人実行のハング**: 安全のために何でも `ask` で止めると人間が画面に張り付く羽目になり、逆に無人バッチやサブエージェントが `ask_question` を呼ぶとそのままタイムアウト・ハングする。
 
-本セットアップは、これら5つの構造的課題をそれぞれ独立した仕組みで解決しています。
+v2.0 の合言葉は **`GEMINI.md §0.8`「過剰なテストとルール化をせず、立ち回りは軽量に、契約は厳密に」** です。
 
 ---
 
-## 2. 5つのコアメカニズム
+## 2. 6つのコアメカニズム
 
-### ① Internal-First PAC と確信度の校正 (`GEMINI.md` §0.1, §0.4)
-- 順調な中間ステップの Predict（目的・予測・確信度）→ Act → Compare（照合）はモデルの内部思考（`<thought>`）で常時実行し、毎ターンの冗長な定型出力（「二重 CoT 課金」）を排除します。
-- その代わり、本当に人間とエージェントの注意を集中すべき **高シグナル4地点**（①着手前の前提検証 §0.3、②予測と異なる結果が出たサプライズ瞬間 §0.2、③不可逆操作の Human Gate §2.2、④証拠つき完了前セルフレビュー §0.5）でのみ可視出力を義務づけます。
-- 確信度は主観ではなく**証拠の出自**で上限を決めます（学習知識のみの API・CLI・モデル名は確信度50%未満＝使用前の Grounding 必須）。
+### ① 軽量常駐コア ＋ 条件発火（`trigger: model_decision`）＋ オンデマンド専門資産
+- **常駐は最小3本（合計 約 16KB）**: `GEMINI.md`（§0〜§2）、`agy-harness/rules/AGENTS.md`（§4〜§11）、`claude-orchestrator-kit/rules/AGENTS.md` だけを常駐させ、ルール予算に十分な余白を保ちます（`verify.py` が `< 20,000B` を機械検証）。
+- **ドメイン規律は条件発火**: `multi-agent-kit/rules/audit-independence.md` と `multi-axis-investigation-kit/rules/multi-axis-investigation.md` は YAML frontmatter の `trigger: model_decision` により、レビューや多軸調査の局面でのみロードされます。
+- **専門レビュアー20体はオンデマンド化**: `multi-agent-kit/agents/` には常駐コア4体のみ残し、専門20体は `skills/multi-agent-opinion/references/reviewers/*.md` に格納。必要なときだけ `define_subagent`（Lane 1）または Swarm `brief` からの `read_file`（Lane 2）で読み込みます。
 
-### ② 機械的ガードレールとスマート素通し (`agy-harness` Lifecycle Hooks)
-プロンプトのルールは忘却されることがありますが、`hooks.json` によるプロセス外スクリプトは 100% 発火します：
-- **`guard_commands.py` (`PreToolUse`)**: `npm install` / `pip install` / `@latest` / `--no-verify` / `curl | sh` を実行前にブロックし、その場で `pnpm` / `uv` への最適解をエージェントに提示します。`/tmp`・`$TMPDIR`・`scratch` に加えて **アクティブなワークスペース（`workspacePaths`）配下の安全対象（`.worktrees/<branch>/<通常ファイル>` を含み、`.git`/`.env`/`.worktrees` ルート等は保護維持）の `rm`** を自動許可しつつ、ワークスペース外・破壊的操作・`git branch -D` 等は UI を止めない非ブロッキング `deny`（`[DEFER_HUMAN_GATE]`）でスキップさせ、`Human Gate（pending_human_review）` 提示後の次ターンでユーザーが明示承認した操作のみ **`gemini-decision-1`** による4軸 `noul` 検証（`_human_gate_decision.py`）で安全に自動通過させます。
-- **`guard_file_edits.py` (`PreToolUse`)**: `/tmp`・`$TMPDIR`・`scratch`・ワークスペース内の安全対象以外の削除や、テストファイルへの `.only()` / `.skip()` / `expect(true).toBe(true)` / 空 `except: pass` 混入を非ブロッキング `[DEFER_HUMAN_GATE]` として検知・保留し、次ターン承認時は同様に `gemini-decision-1` 検証に対応します。
-- **`guard_urls.py` (`PreToolUse`)**: `localhost` / `[::1]` 等のローカル開発サーバーと公式ドメインを素通ししつつ、`urlsplit` により `?`・`#`・`userinfo@`・`\` 偽装を含む未知ドメインアクセスを確認へ回します。
-- **`session_context.py` (`PreInvocation`)**: 会話開始時と40回の呼び出しごとに今日の日付と1行リマインドを公式 `systemMessage` 形式で軽量注入し、長時間の会話でも規律の風化を防ぎます。
-- **`stop_selfreview.py` (`Stop`)**: 実ファイル変更を伴うターンで完了マーカー（`GOAL_COMPLETE` 等）が欠落しているとき、または未追跡バイナリが30件以上放置されているときのみ引き止め、質問応答・調査のみの会話や既にセルフレビュー済みの応答は追加レイテンシゼロで即座に `allow` 素通しします。
+### ② Internal-First PAC と確信度の校正 (`GEMINI.md` §0.1, §0.4)
+- 順調な中間ステップの Predict → Act → Compare は内部思考で行い、冗長な中間報告を省きます。
+- 可視出力は **高シグナル4地点**（①着手前の前提検証 §0.3、②サプライズ・KPI乖離 §0.2、③不可逆操作の Human Gate §2.2、④証拠つき完了前セルフレビュー §0.5）に集中させます。
+- 確信度は証拠の出自で校正し、高速変化領域（API・モデル・CLI・価格）は `< 50%` 扱いとして一次確認（§4.6）を義務づけます。
 
-### ③ 段階的合意と反証を組み込んだ 9ステップ `grill-me` / `grilling`
-曖昧な要件に対して「1問聞いては少し調べ、また思いつきで聞く」場当たり的インタビューや、ゴール未合意のままいきなり関数レベルの TODO リストを作るアンチパターンを排し、3段階の Ask（②ゴール合意 → ④基本方針［**1項目1Ask・複数セクション混同禁止**］ → ⑦詳細TODO［**1項目1Ask**］）と2回の反証レビュー（⑥調査結果の反証・⑧計画の反証）を構造化しています。
+### ③ 6種の機械的ガードレール (`agy-harness` Lifecycle Hooks)
+プロンプトの規律は長い会話で風化しますが、`hooks.json` のプロセス外スクリプトは 100% 発火します：
+- **`guard_commands.py` (`PreToolUse`)**: `npm install` / `pip install` / `@latest` / `--no-verify` / `curl | sh` をブロック。`/tmp`・`$TMPDIR`・`scratch`・**アクティブな `workspacePaths` 配下（`.worktrees/<branch>/<通常ファイル>` 含む）の安全 `rm`** は自動許可しつつ、範囲外・破壊操作・ポリシー台帳改変は非ブロッキング `deny`（`[DEFER_HUMAN_GATE]`）でスキップし、Phase-1.5（事前承認台帳）/ Stage A（`ask_question` 橋渡し）/ Phase-2（次ターン明示承認 `gemini-decision-1`）で段階検証します。
+- **`guard_file_edits.py` (`PreToolUse`)**: 安全削除判定、`trusted_project_policies.json` 等のポリシー台帳改ざん防御、テストファイルへの `.only()` / `.skip()` / 恒真アサーション / 例外握り潰し検知。
+- **`guard_urls.py` (`PreToolUse`)**: `localhost` / 公式ドメインを素通ししつつ未知ドメインを確認へ回します（無人実行・サブエージェントではハング防止のため自動で非ブロッキング `[DEFER_HUMAN_GATE]` `deny` に切替）。
+- **`guard_ask_question.py` (`PreToolUse`)**: サブエージェント・Swarm ワーカー・無人環境（`AGY_UNATTENDED=1`・`[AGY_UNATTENDED_JOB]`・`AGY_UNATTENDED_PROMPT_PATTERNS`）からの `ask_question` を機械遮断し、対話中メインセッションのみ許可します。
+- **`session_context.py` (`SessionStart`)**: 毎ターンの `PreInvocation` ではなく `SessionStart` で本日日付と1行リマインドを軽量注入し、さらに **Split-Brain Multi-Hub 検知**（同一 `~/.gemini/antigravity` に対する複数 Hub 同時稼働による DB 破損警告）と14日超ステートの GC を実行します。
+- **`stop_selfreview.py` (`Stop`)**: 実ファイル変更（ネスト `self` サブエージェント含む）後の完了マーカー欠落、未追跡バイナリ30件超放置、および「確認します」と言ったままツールを呼ばずに終わる未完意図（`promised_ask_no_tool` / `unfinished_intent`）を検知します。
 
-### ④ 脱中心化（Mindfulness）と 理念SSOT × 動的モデル解決の 2レーン監査 (`multi-agent-kit`)
-- **3ストライク時の脱中心化**: 3回連続で壁にはじかれたら、まず `mindfulness` スキルで評価語を一切禁じた純粋事実（Facts）だけを観察させ、選択的注意（思い込み）を解除します。それでも打開できなければ標準の `ask-opus`（`swarm(action="models")` で動的選択した最新内蔵 Claude Opus High による別ベンダー目線の軍師助言）または `multi-agent-opinion`（モードB）で別アプローチを導出します（Human 明示指示かつ商用 API キー設定時のみ外部 `ask-fable` も選択可）。
-- **理念 SSOT とモデル選定の分離（2レーン設計 ＆ Advisor Strategy）**: 各専門エージェントのプロンプト正本（`agents/*.md`）からモデル固有名を排し、計画着手前には主担当（`Neon` 等）の迷走・手戻りを防ぐ **`planning-advisor`**（`agents/planning-advisor.md` SSOT を用い `swarm` で最新 `Claude Opus High` / `Gemini 4 Carbon High` を単体または Dual 並列召喚して短尺の戦略助言を取得）、日常の軽量監査（Tier 1 / 軽量 Tier 2）には機械的 Read-Only・完全隔離の **`invoke_subagent`（Lane 1）**、節目の総合反証・異種ベンダー監査には **`swarm(action="models")` で2フェーズ独立査読する Swarm パネル（Lane 2）** を併用します。
-- **クリーンルーム原則 (§3.4)**: レビュアーには「作成者の苦労話や言い訳」を一切渡さず、純粋な **Git 差分 ＋ 不変条件仕様（Invariants Spec）** のみを渡します。
-- **リスク・速度比例の Tier 0〜3 スケーリング & 実装出口ゲート (§3.5)**:
-  - **Tier 0（軽微変更のみ）**: 文書・設定・CSS微調整、または単一コード `25行未満` の微修正（実装委譲なし）のみメイン自身の差分・テスト確認（`§0.5` セルフレビュー）で即時完了し、サブエージェント起動待ちを発生させません。
-  - **Tier 1（通常実装・委譲後の必須出口ゲート）**: `flash-implementer` 委譲後や、コード `2ファイル以上` / 追加・変更 `25行以上` の実装後は、高速な `second-opinion-lite`（1ターン5〜15ファイル並列読取）または `carbon-verifier`（状態遷移・認証・決済・視覚検証・12往復上限）でクリーンルーム反証を必ず実行します（スマート `process-review-gate.mjs` により機械的にも担保）。
-  - **Tier 2（重要ロジック変更）**: 15体の専門カタログから変更領域に直結する **3〜6体を選抜** して並列走査し、Stage 2 で事実照合（ハルシネーション指摘の棄却）と複合監査を実施（または Swarm 動的モデル解決パネルで異種ベンダー複眼査読）。
-  - **Tier 3（リリース前・3ストライク Mode B）**: 単一責任15体 × 複眼3体のフルパイプラインを起動し、死角ゼロで徹底検証します。
+### ④ リスク比例 3ティア適応型 `grill-me` / `grilling`
+一律9ステップの要件定義は小〜中規模タスクでは過剰なクォータと往復を生みます。v2.0 では不変ガード（ゴール未合意での細部着手禁止・1項目1Ask・`(Recommended)` 先頭）を維持したまま、**Tier S（Lite 4-step 既定）・Tier M（Standard 6-step）・Tier L（Deep 9-step）** へ自動スケールします。
 
-### ⑤ 損益分岐点オーケストレーションとレイテンシ最適化 (`claude-orchestrator-kit`)
-- `Gemini 4 Neon` や `Carbon` のような上位推論モデルは1手あたりの固定 TTFT（7〜20秒超）が大きいため、審査 `0ms` で実行できる 15ファイル以内の `read_file` / `grep` や 10秒以内の単発コマンドまでサブエージェントに投げると「子起動＋親再推論」で逆に遅くなり、逆に数百行のテストログや 16ファイル以上の広域検索を親で抱えるとコンテキストが膨張します。
-- そこで **損益分岐点（Break-Even）基準** と **1ターン並列ツールバッチ＆`agy_tool_safety` 高速パス規律**（素の `pnpm`/`uv` 優先、不要な `&&`/`;` 回避）を定め、局所・プロジェクト横断確認はメインが並列バッチで即決し、重いビルド・全テスト（`flash-runner`）や広域多軸調査（`flash-investigator`）のみ高速な Flash ワーカーへ逃がすことで、推論品質と体感速度の両立を実現しています。
+### ⑤ 理念 SSOT × 動的モデル解決の 2レーン監査 ＆ Dual High Advisor (`multi-agent-kit` / `claude-orchestrator-kit`)
+- **計画時点の Dual High Advisor (`planning-advisor`)**: 複数モジュール・契約変更・不可逆改修の着手前に、`swarm(action="models")` で最新内蔵 **Claude Opus High × Gemini 4 Carbon High** を並列召喚して短尺の戦略助言を取得（片系 429 / 残 `0%` 時は生存側1本へ自動縮退）。さらに **§4 Advisor 相談自走プロトコル** により、相談→推奨採用→実装→検証→出口監査まで途中 Ask なしで完走できます。
+- **実装後の Tier 0〜3 出口ゲート (`process-review-gate.mjs` v2.0)**:
+  - **Tier 0**: 文書・設定・単一コード `25行未満`（委譲なし）はメイン確認のみで即時完了（※社外提出物・対外文面は `GEMINI.md §2.4` で Tier 0 除外・`second-opinion-lite` 必須）。
+  - **Tier 1**: `flash-implementer` / ネスト `self` 委譲後、またはコード `2ファイル以上` / `25行以上` 変更後は `second-opinion-lite` または `carbon-verifier` でクリーンルーム反証必須。
+  - **Tier 2 / Mode D / Tier 3**: 専門20体カタログから必要最小限の 2〜6 体を選抜（または Lane 2 Swarm 動的モデル解決パネル）し、`mindfulness-inspector` による事実照合（`CONFIRMED / UNVERIFIED / REJECTED`）でハルシネーション指摘を排除します。
+
+### ⑥ 損益分岐点オーケストレーション & 適応型バックオフ監視 (`claude-orchestrator-kit`)
+- 15ファイル以内の読取・編集や10秒以内の単発コマンドはメイン自身が 1ターン5〜15件の並列ツールバッチで即決し、16ファイル以上の広域調査（`flash-investigator`）・長大ログのフルビルド/テスト（`flash-runner`）・定型実装（`flash-implementer`）のみ Flash ワーカーへ委譲します。
+- 長時間タスクの監視には **`TimerCondition="<TaskId|conversationId>"`** と段階バックオフ（`180s → 600s → 1800s`）を規定し、無駄なポーリング起動を排除しています。
+
+実運用での応用エコシステム（ブラウザ中継・Webhook 通知・ドメイン特化プラグイン・Session Bus / Action Inbox / Sidecar パターン）については [docs/REFERENCE_ARCHITECTURE.md](./REFERENCE_ARCHITECTURE.md) を参照してください。

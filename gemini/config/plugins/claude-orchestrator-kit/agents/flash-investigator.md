@@ -7,11 +7,8 @@ excludeDefaultComponents: true
 mainAgent: false
 subagent: true
 tools:
-  - view_file
-  - grep_search
-  - list_dir
+  - read_file
   - search_web
-  - read_url_content
   - send_message
 ---
 

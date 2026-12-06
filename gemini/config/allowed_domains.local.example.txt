@@ -1,0 +1,6 @@
+# User-local allowed domains for agy-harness trust-boundary-guard (guard_urls.py)
+# Copy this file to ~/.gemini/config/allowed_domains.local.txt and add one domain per line.
+# Subdomains are matched automatically. This file is never overwritten by install.py.
+#
+# example.com
+# docs.internal.example.org

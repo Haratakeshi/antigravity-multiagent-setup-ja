@@ -1,3 +1,8 @@
+---
+trigger: model_decision
+description: "Orthogonal multi-axis investigation, reframing detection, and dual-horizon grounding discipline. Apply when investigating bugs, KPI anomalies, external APIs/specs, or multi-module architecture questions."
+---
+
 # Multi-Axis Investigation & Grounding Rules (多軸調査・探索規律)
 
 Web Grounding（最新仕様・API・障害調査）およびコードベース探索における単線的な見落としを防ぐ行動規律です。

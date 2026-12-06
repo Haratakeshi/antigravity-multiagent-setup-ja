@@ -1,84 +1,103 @@
 # カスタマイズ・環境別運用ガイド (Customization & Compliance Guide)
 
-他の PC や異なる開発環境へ導入した際のカスタマイズ方法と、標準の内蔵 Opus 運用および外部 API 利用時の規約保護設計をまとめています。
+他の PC や異なる開発環境へ導入した際のカスタマイズ方法、Phase-1.5 / Phase-2 Human Gate の設定、外部 API 利用時の規約保護設計、および各種環境変数をまとめています。
 
 ---
 
-## 1. 標準の内蔵 Claude Opus 動的運用 (`ask-opus` / 2レーン監査) と、重要局面限定の外部 API (`ask-fable`)
+## 1. 標準の内蔵モデル完結運用 (`planning-advisor` / `ask-opus` / 2レーン監査) と外部 API ガード
 
-本セットアップは **外部 CLI や API キーが一切なくても、Antigravity 内蔵モデルだけで 100% 動作** し、かつ Anthropic / Google 双方の利用規約（ToS）を厳格に遵守する2段構成を採っています。
+本セットアップは **外部 CLI や API キーが一切なくても、Antigravity 内蔵モデルだけで 100% 動作** し、Anthropic / Google 双方の利用規約（ToS）を厳格に遵守する2段構成を採っています。
 
-### ① 日常・標準運用: `planning-advisor` / `ask-opus` ＆ 2レーン複眼監査（100% Antigravity 内蔵・モデル世代自動追従）
-- メインモデルが `Gemini 4 Neon` / `Carbon` 等の場合でも、計画着手前の **`planning-advisor`** スキル（Single Opus High / Carbon High / Dual High 並列）および実装中の **`ask-opus`** スキルは毎回 **`swarm(action="models", all=True)` からその時点の最新内蔵 `Claude Opus (High)` / `Gemini 4 Carbon (High)` を動的選択** して独立クリーンコンテキスト召喚し、別ベンダー目線・長考視点の助言を取得します（メインが既に内蔵 Opus の Mode C では `planning-advisor` / `senior-architect-advisor` を起動）。
-- 出口反証ゲート（Tier 1）は内蔵 `second-opinion-lite` / `carbon-verifier`、日常 Tier 2 と Stage 2 事実再検査は `invoke_subagent`（**Lane 1**: 最新版 Antigravity で `flash` → `Hydrogen High` へ自動追従）が標準で動作します。
-- 節目の大型設計や異種ベンダー（Gemini × Claude）複眼レビューでは `multi-agent-opinion` §4 の **Swarm 動的モデル解決パネル（Lane 2）** を起動でき、固定世代 ID なしで常に最新 Fast / Frontier / Claude モデルへ理念（`agents/*.md` SSOT）を渡せます。
+### ① 日常・標準運用（100% Antigravity 内蔵・世代自動追従）
+- **計画前 (`planning-advisor`)**: `swarm(action="models", all=True)` から最新内蔵 **`Claude Opus (High)` × `Gemini 4 Carbon (High)`** を標準既定（Dual High）で並列召喚し、片系が 429 または残 `0%` のときは生存側 1 本へ自動縮退します（メインが既に内蔵 Claude の Mode C では内蔵 `planning-advisor` サブエージェントを使用）。
+- **実装中 (`ask-opus`)**: 難所・3ストライク時に最新内蔵 `Claude Opus (High)` を動的選択して召喚します。
+- **実装後 (`multi-agent-opinion` / `second-opinion-lite` / `carbon-verifier`)**:
+  - **Lane 1（通常）**: `invoke_subagent`（常駐コア4体＋必要時のみ `references/reviewers/*.md` から `define_subagent` で動的ロードする専門20体）。
+  - **Lane 2（節目・Mode D・異種ベンダー監査）**: `swarm(action="models")` で最新 Fast / Frontier / Cross-Vendor を動的解決する 2フェーズ独立査読パネル。
 
 ### ② 重要タスク限定の外部 API 呼び出し: `ask-fable`（Human 明示指示 ＋ 商用 API キー必須）
-Anthropic の個人向け利用規約（Consumer Terms of Service）では、個人定額サブスクリプション（`claude.ai` Free/Pro/Max/Ultra の OAuth セッション）へ他社エージェントやスクリプトから自動アクセスすることが禁止されています。そのため `ask_fable.py`、`exit_review.py`、`sonnet_inspect.py` には以下の **二重のハードウェア級ロック** が組み込まれています：
-
-1. **Human 明示承認ロック（`--human-authorized` 必須）**:
-   エージェントが自律判断で勝手に外部有料 API を叩くことはできません。人間がプロンプトで明示的に `ask-fable`（外部 Fable 5.2 API 利用）を指示したときのみ実行されます。
-2. **商用 API 認証ロック ＆ 公式 `--bare` モード強制**:
-   環境変数 `ANTHROPIC_API_KEY` または `~/.gemini/.env`（パーミッション `600` 推奨）内の `ANTHROPIC_API_KEY=<YOUR_ANTHROPIC_API_KEY>`（もしくは Bedrock / Vertex AI / Foundry 商用認証）が設定されていない場合、スクリプトは `claude` バイナリを起動する前に即座に `exit code 2`（`[BLOCKED_CONSUMER_OAUTH]`）で停止し、内蔵の `ask-opus` / 内蔵サブエージェントへフォールバックします。実行時も公式 `--bare` フラグを強制するため、Keychain や `claude.ai` OAuth トークンは一切読み取られません。
+Anthropic の個人向け利用規約（Consumer Terms of Service）では、個人定額サブスクリプション（`claude.ai` Free/Pro/Max/Ultra の OAuth セッション）へ外部スクリプトから自動アクセスすることが禁止されています。そのため `ask_fable.py` / `exit_review.py` / `sonnet_inspect.py` には二重ロックが組み込まれています：
+1. **Human 明示承認ロック（`--human-authorized` 必須）**: エージェントの自律判断による実行を禁止。
+2. **商用 API 認証ロック ＆ 公式 `--bare` モード強制**: 環境変数または `~/.gemini/.env`（パーミッション `600` 推奨）に有効な商用 `ANTHROPIC_API_KEY`（または Bedrock / Vertex AI / Foundry 認証）が無い場合は `exit code 2`（`[BLOCKED_CONSUMER_OAUTH]`）で即遮断し、内蔵モデルへフォールバックします。
 
 ---
 
-## 2. Human Gate 第2フェーズ自動通過（Gemini Decision 1）の設定
+## 2. Human Gate（Phase-1.5 事前承認 / Stage A `ask_question` 橋渡し / Phase-2 自動通過）の設定
 
-`agy-harness`（v1.8+）では、ワークスペース外・保護対象・`git branch -D` などの要注意操作を「確認ダイアログで即停止」させず、まず非ブロッキング `deny`（`[DEFER_HUMAN_GATE]`）でスキップして残りのゴール作業を完遂し、最終報告の **「Human Gate（手動確認・実行依頼）」**（`pending_human_review`）へ集約提示します。
+`agy-harness` v2.0 の Human Gate は3段階で動作します：
 
-### ① `GEMINI_API_KEY` 未設定時 vs 設定時の挙動
+1. **Phase-1（通常時）**: ワークスペース外・保護対象・`git branch -D` 等の要注意操作を UI 確認で即停止させず、非ブロッキング `deny`（`[DEFER_HUMAN_GATE]`）でスキップ → 残りの作業・検証・出口監査を完遂 → ターン末尾の「Human Gate（手動確認・実行依頼）」（`pending_human_review`）へ集約提示し、対話メインでは1回だけ `ask_question` を出します。
+2. **Stage A（同一ターン `ask_question` 橋渡し）**: `ask_question` でユーザーが実行を選択した直後にエージェントが再実行すると、フックが **`force_ask`**（UI の1クリック許可ボタン）へ自動変換して安全に橋渡しします（無効化・挙動変更は `AGY_HUMAN_GATE_IN_TURN_MODE`）。
+3. **Phase-2（次ターン文字承認 — `gemini-decision-1`）**: ユーザーが次ターンで承認返信した場合、`GEMINI_API_KEY` が設定されていれば **`gemini-decision-1`**（4問 `noul`・出力トークン 0・約 300〜500 ms）で承認・スコープ一致・非難読化・非壊滅的を判定して自動 `allow`（キー未設定時は `force_ask` フォールバック；完全 `deny` にしたい場合は `AGY_HUMAN_GATE_FALLBACK=deny`）。
+4. **Phase-1.5（プロジェクト事前承認ポリシー台帳 — オプション）**: 特定プロジェクトで定常的に許可したい操作（例: マージ済み feature ブランチ・一時 worktree の片付け）をローカル台帳へ登録しておくと、1ターン目から `gemini-decision-1` がポリシーと照合して自動許可できます。
 
-- **未設定時（そのままでも利用可能）**:
-  - ユーザーが次ターンで承認・実行依頼した場合、Phase 2 フォールバックとして **`force_ask`**（Antigravity 標準の確認ボタンを1回表示）へ切り替わり、安全に実行できます（自動スキップのまま完全 `deny` にしたい場合は環境変数 `AGY_HUMAN_GATE_FALLBACK=deny` を設定します）。
-- **設定時（チャット承認だけで自動通過 — 推奨）**:
-  - Google AI Studio 等で取得した `GEMINI_API_KEY` を `~/.gemini/.env`（パーミッション `600` 推奨）に設定すると、`PreToolUse` フックが **`gemini-decision-1`**（Gemini Decisions API: `POST https://generativelanguage.googleapis.com/v1beta/decisions`）で前ターンの Human Gate 提案・最新の `USER_EXPLICIT` 返信・実行予定コマンドの3点を照合し、**4問の `noul` 判定（承認・スコープ一致・難読化なし・非壊滅的）がすべて高確信で Yes** の場合のみ自動で `allow` します。
-
+### ① `GEMINI_API_KEY` の設定（Phase-1.5 / Phase-2 有効化）
 ```bash
-# ~/.gemini/.env に追記する例（絶対にリポジトリへコミットしないこと）
+# ~/.gemini/.env に追記（絶対に Git コミットしない・chmod 600 推奨）
 GEMINI_API_KEY="YOUR_GEMINI_API_KEY"
 ```
 
-### ② コスト・レイテンシ・セキュリティ設計
-
-- **平時コスト・オーバーヘッドゼロ**: 通常の許可コマンド（`allow`）や禁止コマンド（`DENY`）では `_human_gate_decision` や `urllib` を遅延インポートで一切読み込まず、API も呼びません。前ターンに `pending_human_review` がある承認返信時のみ発火します。
-- **低コスト・高速**: `gemini-decision-1` はテキスト生成を行わず確率のみを返すため **出力トークン 0**（入力単価も低コスト）、実測 **約 300〜500 ms** で判定が完了します。
-- **バイパス不能境界**: `curl | sh` / `npm install` / `pip install` / `--no-verify` / `crontab` 等の Hard `DENY`、およびルート `/`・ホーム `~`・システム領域・`~/.ssh` 等や `dd of=/dev/*`・`mkfs*`・`diskutil erase*/apfs delete*` 等の壊滅的レッドラインは Decision 1 を呼ばず常に `deny` を維持します。
-- **監査ログ**: 第2フェーズの判定結果（`decision`, `latency_ms`, 各問スコア。API キーは記録対象外）は `~/.local/state/agy-harness/human_gate_decisions.jsonl` に記録されます。
-
----
-
-## 3. ブラウザ操作環境（`cdp-relay` vs 内蔵 `browser` サブエージェント）
-
-- Chrome / Edge 144 以降では、MCP の `chrome_devtools` / `edge_devtools` 直結を使うとブラウザ側にモーダル承認ダイアログが出て無人実行がデッドロックするため、`GEMINI.md §2.3` で使用を禁止しています。
-- 標準では **Antigravity 内蔵の `browser` サブエージェント**（または Playwright 等のヘッドレス E2E）がそのまま使われます。
-- もし普段使いのログイン済み Chrome プロファイルを直接操作する拡張機能中継 MCP（`cdp-relay` 等）を別途導入している環境では、自動的にそちらを優先利用できます。
-
----
-
-## 4. ルールファイルを自分好みに編集する際の鉄則（24,000バイト制限）
-
-Antigravity のルールファイル（`GEMINI.md` および各 `AGENTS.md`）には **1ファイルあたり 24,000 バイトの上限** があり、超過分は警告なしで末尾から切り捨てられます。
-
-ルールを追記・カスタマイズした後は、必ず以下のいずれかでサイズを確認してください：
+### ② Phase-1.5 信頼プロジェクトポリシー台帳の設定（任意）
+`install.py` が配置するテンプレート `~/.gemini/config/trusted_project_policies.example.json` をコピーして編集します：
 
 ```bash
-# 単体確認
-wc -c ~/.gemini/GEMINI.md
-
-# リポジトリ側で編集した場合の一括検証
-python3 scripts/verify.py
+cp ~/.gemini/config/trusted_project_policies.example.json ~/.gemini/config/trusted_project_policies.json
+chmod 600 ~/.gemini/config/trusted_project_policies.json
 ```
 
-- 特定ライブラリやフレームワークの詳細手順は `GEMINI.md` に書かず、`~/.gemini/config/skills/<skill-name>/SKILL.md` として切り出す（Progressive Disclosure）のがベストプラクティスです。
+- `workspace_root` にプロジェクトの絶対パス、`allow_categories` に許可カテゴリ（`rm`, `git_discard`, `delete_file` の部分集合）、`policy_text` に許可・禁止境界を記述し、`enabled: true` に設定します。
+- プロジェクト内のルールファイルを SHA-256 ハッシュ固定で参照させたい場合は、以下のヘルパーでハッシュを取得できます：
+  ```bash
+  python3 ~/.gemini/config/plugins/agy-harness/scripts/_human_gate_decision.py --hash /path/to/repo/GEMINI.md
+  ```
+- **改ざん防御**: `trusted_project_policies.json` 自体の編集・削除・コマンド改変は `guard_file_edits.py` / `guard_commands.py` によりエージェントからの自律実行が常に拒否されます（`staging`/`prod` デプロイ、`git push --force`、壊滅的レッドラインも台帳記載に関わらず常にバイパス不能）。
+- **監査ログ**: 判定ログ（API キー非出力）は `~/.local/state/agy-harness/human_gate_decisions.jsonl` に記録されます。
 
 ---
 
-## 5. `agy-harness` の Hook を一部調整・無効化したい場合
+## 3. 無人実行・バッチジョブ向けの `ask-question-guard` カスタマイズ
 
-- **特定ドメインを信頼境界（URL アクセス許可リスト）に追加したい場合**:
-  自社や個人プロジェクト固有のドメインは `~/.gemini/config/allowed_domains.local.txt` を新規作成して1行1ドメインで記載するのが推奨です（サブドメインも自動許可され、`install.py` の再実行でも上書きされません。共通リスト `~/.gemini/config/plugins/agy-harness/scripts/allowed_domains.txt` への追記も可能です）。
-- **完了マーカー引き止めだけを一時スキップしたい場合**:
-  未追跡バイナリストーム検知を維持したまま `GOAL_COMPLETE` マーカー確認のみをスキップしたい場合は、環境変数 `AGY_SKIP_STOP_MARKER_GATE=1` を設定できます。
-- **特定の Hook だけを一時的に OFF にしたい場合**:
-  `~/.gemini/config/plugins/agy-harness/hooks.json`（または `~/.gemini/config/hooks.json`）内の該当フックオブジェクト（例: `"completion-gate"` や `"process-review-gate"`）に `"enabled": false` を設定すると、プラグイン全体を維持したまま個別の Hook だけを無効化できます。
+`agy-harness` v2.0 の `guard_ask_question.py` は以下を自動遮断します：
+- 環境変数 `AGY_UNATTENDED=1`
+- `USER_INPUT` を持たない Subagent / Swarm ワーカー
+- プロンプト先頭が `[AGY_UNATTENDED_JOB ...]` で始まる定期実行ジョブ
+
+独自の定期ジョブヘッダを追加遮断したい場合は、環境変数 **`AGY_UNATTENDED_PROMPT_PATTERNS`** に正規表現を `||` または改行区切りで設定できます：
+```bash
+export AGY_UNATTENDED_PROMPT_PATTERNS='^\s*\[NIGHTLY_REPORT\]||^\s*\[CRON_CHECK\]'
+```
+
+---
+
+## 4. ブラウザ操作環境（内蔵 `browser` vs 外部 `cdp-relay`）
+
+- Chrome / Edge 144 以降では MCP の `chrome_devtools` / `edge_devtools` 直結が承認ダイアログでデッドロックするため、`GEMINI.md §2.3` で使用を禁止しています。
+- **ローカル・認証不要 UI（`localhost` / `127.0.0.1`）**: Antigravity 標準内蔵の **`browser` サブエージェント**（または Playwright）を使用します。
+- **認証必須・ログイン済み外部ブラウザ**: 別途公開している独立リポジトリ **[Haratakeshi/cdp-relay](https://github.com/Haratakeshi/cdp-relay)**（MV3 拡張機能 ＋ ローカル中継サーバー）を導入すると、普段使いのログイン済みプロファイルをデッドロックなしで安全操作できます（詳細は [docs/REFERENCE_ARCHITECTURE.md](./REFERENCE_ARCHITECTURE.md) 参照）。
+
+---
+
+## 5. ルール予算と編集時の鉄則（単体 `< 24KB` ＆ 常駐合計 `< 20KB`）
+
+Antigravity のルールファイルには **1ファイルあたり 24,000 バイト上限** があるだけでなく、常駐ルール全体の合計が大きすぎると **`defaultRulesBudget`（約 20,000 トークン）を超過して最上位の `~/.gemini/GEMINI.md` がシステムプロンプトから自動追放** されます。
+
+- 特定領域の手順やチェックリストは常駐 `GEMINI.md` / `AGENTS.md` に追記せず、**`trigger: model_decision` 付き条件発火ルール** または **`skills/<name>/SKILL.md` / `references/*.md`** へ切り出してください。
+- 編集後は必ずサイズを確認してください：
+  ```bash
+  wc -c ~/.gemini/GEMINI.md ~/.gemini/config/plugins/agy-harness/rules/AGENTS.md ~/.gemini/config/plugins/claude-orchestrator-kit/rules/AGENTS.md
+  # リポジトリ側で編集した場合の一括検証（単体 < 24KB & 常駐合計 < 20KB を自動検査）:
+  python3 scripts/verify.py
+  ```
+
+---
+
+## 6. 個別フック・信頼ドメイン・環境変数のチューニング一覧
+
+| 設定 / 環境変数 | 役割 |
+|---|---|
+| `~/.gemini/config/allowed_domains.local.txt` | `guard_urls.py` のユーザー固有許可ドメイン（`allowed_domains.local.example.txt` をコピーして作成・1行1ドメイン・`install.py` 非上書き）。 |
+| `AGY_HUMAN_GATE_FALLBACK=deny` | `GEMINI_API_KEY` 未設定時の Phase-2 フォールバックを `force_ask` から完全 `deny` へ切替。 |
+| `AGY_SKIP_STOP_MARKER_GATE=1` | `stop_selfreview.py` の完了マーカー引き止めのみスキップ（未追跡バイナリストーム検知は維持）。 |
+| `AGY_SKIP_SPLIT_BRAIN_GUARD=1` | `session_context.py` の複数 Hub 同時稼働警告を抑止。 |
+| `AGY_STATE_TTL_DAYS=14` | `~/.local/state/agy-harness/` 配下のフック状態ファイル GC 保持日数（既定 14 日）。 |
+| `hooks.json` 内 `"enabled": false` | プラグイン全体を維持したまま個別の Hook（例: `"completion-gate"`, `"ask-question-guard"`, `"process-review-gate"`）だけを一時無効化。 |

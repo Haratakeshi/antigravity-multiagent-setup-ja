@@ -13,6 +13,8 @@ Exit codes:
   2 = unavailable / blocked (missing API key, missing --human-authorized, CLI absent, or timeout -> fallback to ask-opus)
   3 = model mismatch (did not run on expected model)
 """
+from __future__ import annotations
+
 import argparse
 import faulthandler
 import json

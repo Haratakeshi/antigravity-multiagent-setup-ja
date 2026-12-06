@@ -8,15 +8,12 @@ excludeDefaultComponents: true
 mainAgent: false
 subagent: true
 tools:
-  - view_file
-  - grep_search
-  - list_dir
-  - write_to_file
-  - replace_file_content
+  - read_file
+  - write_file
+  - edit_file
   - run_command
   - manage_task
   - search_web
-  - read_url_content
   - send_message
 ---
 

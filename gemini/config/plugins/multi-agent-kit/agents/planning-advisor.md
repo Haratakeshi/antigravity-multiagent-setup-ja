@@ -3,15 +3,12 @@ name: planning-advisor
 inheritCustomizations: false
 excludeDefaultComponents: true
 rules:
-  - ~/.gemini/config/plugins/multi-agent-kit/rules/AGENTS.md
+  - ~/.gemini/config/plugins/multi-agent-kit/rules/audit-independence.md
 description: "Pre-implementation cross-cutting architecture & planning advisor (Read-Only SSOT for Swarm High-tier Opus/Carbon advisors and multi-agent-opinion Mode C)."
 model: inherit
 tools:
-  - view_file
-  - grep_search
-  - list_dir
+  - read_file
   - search_web
-  - read_url_content
   - send_message
 subagent: true
 ---

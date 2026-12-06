@@ -1,0 +1,14 @@
+# Antigravity Gemini Custom Command Configuration
+
+[command]
+name = "antigravity-setup"
+description = "Bootstrap the current project with Antigravity Gemini rules, GEMINI.md, AGENTS.md, tailored subagents, and deploy wrappers."
+prompt = """
+Use the 'antigravity-project-setup' skill to scan the current project and generate:
+1. GEMINI.md (project guidelines on parallel subagents, 1-thread-1-task, and supply chain security)
+2. AGENTS.md (technical specs, directories, coding standards) — plural; Antigravity does not read a singular AGENT.md
+3. Tailored subagents under .agents/plugins/project-agent-kit/agents/ (frontend, backend, db, deploy specialists)
+4. Custom skills under .agents/plugins/project-agent-kit/skills/ and an automated release script in scripts/deploy.sh.
+
+First, check if the project purpose and technical requirements are obvious from the current workspace or files (e.g. Next.js/FastAPI, pnpm/uv). If there is any ambiguity, ask me for confirmation or additional inputs, otherwise proceed to run the bootstrapper directly.
+"""

@@ -31,6 +31,7 @@ os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 RULE_BYTE_LIMIT = 24_000
+ALWAYS_ON_RULE_BUDGET = 20_000
 
 # Constructed dynamically so verify.py itself contains zero literal forbidden prefixes
 FORBIDDEN_PATTERNS = [
@@ -219,6 +220,84 @@ def run_hook_smoke_tests(errors: list[str], node_bin: str | None) -> None:
         except Exception as e:
             errors.append(f"[HOOK_TEST_FAIL] guard_urls `{url_str}` invalid JSON: {e}")
 
+    # guard_ask_question.py tests (v2.0)
+    guard_ask = scripts_dir / "guard_ask_question.py"
+    with tempfile.TemporaryDirectory() as aq_tmp_str:
+        aq_tmp = Path(aq_tmp_str)
+        tp_interactive = aq_tmp / "tp_interactive.jsonl"
+        tp_subagent = aq_tmp / "tp_subagent.jsonl"
+        tp_job = aq_tmp / "tp_job.jsonl"
+        tp_bus_ro = aq_tmp / "tp_bus_ro.jsonl"
+        tp_bus_grill = aq_tmp / "tp_bus_grill.jsonl"
+        tp_custom = aq_tmp / "tp_custom.jsonl"
+
+        tp_interactive.write_text(
+            json.dumps({"step_index": 1, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>hello</USER_REQUEST>"}) + "\n",
+            encoding="utf-8",
+        )
+        tp_subagent.write_text(
+            json.dumps({"step_index": 1, "type": "SYSTEM_MESSAGE", "content": "subagent worker"}) + "\n",
+            encoding="utf-8",
+        )
+        tp_job.write_text(
+            json.dumps({"step_index": 1, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>[AGY_UNATTENDED_JOB id=nightly] run</USER_REQUEST>"}) + "\n",
+            encoding="utf-8",
+        )
+        tp_bus_ro.write_text(
+            json.dumps({"step_index": 1, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>[AGY_SESSION_BUS mode=read_only] check</USER_REQUEST>"}) + "\n",
+            encoding="utf-8",
+        )
+        tp_bus_grill.write_text(
+            json.dumps({"step_index": 1, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>/grilling [AGY_SESSION_BUS mode=grilling] align</USER_REQUEST>"}) + "\n",
+            encoding="utf-8",
+        )
+        tp_custom.write_text(
+            json.dumps({"step_index": 1, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>[DAILY_CRON] report</USER_REQUEST>"}) + "\n",
+            encoding="utf-8",
+        )
+
+        for aq_label, aq_tp, aq_extra_env, aq_exp in [
+            ("interactive", tp_interactive, {}, "allow"),
+            ("unattended_env", tp_interactive, {"AGY_UNATTENDED": "1"}, "deny"),
+            ("subagent", tp_subagent, {}, "deny"),
+            ("unattended_job_hdr", tp_job, {}, "deny"),
+            ("session_bus_read_only", tp_bus_ro, {}, "deny"),
+            ("session_bus_grilling", tp_bus_grill, {}, "allow"),
+            ("custom_pattern_env", tp_custom, {"AGY_UNATTENDED_PROMPT_PATTERNS": r"^\s*\[DAILY_CRON\]"}, "deny"),
+        ]:
+            r_aq = subprocess.run(
+                [sys.executable, "-B", str(guard_ask)],
+                input=json.dumps({"conversationId": f"aq-{aq_label}", "transcriptPath": str(aq_tp)}),
+                capture_output=True,
+                text=True,
+                env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", **aq_extra_env},
+            )
+            try:
+                out_aq = json.loads(r_aq.stdout)
+                if out_aq.get("decision") != aq_exp:
+                    errors.append(f"[HOOK_TEST_FAIL] guard_ask_question {aq_label} -> got {out_aq}, expected {aq_exp}")
+            except Exception as e:
+                errors.append(f"[HOOK_TEST_FAIL] guard_ask_question {aq_label} invalid JSON: {e}")
+
+        # guard_urls.py in unattended mode must return non-blocking deny ([DEFER_HUMAN_GATE]) instead of ask
+        r_u_unatt = subprocess.run(
+            [sys.executable, "-B", str(guard_url)],
+            input=json.dumps({
+                "conversationId": "url-unatt",
+                "transcriptPath": str(tp_subagent),
+                "toolCall": {"name": "read_url_content", "args": {"Url": "https://untrusted-example.invalid/doc"}},
+            }),
+            capture_output=True,
+            text=True,
+            env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+        )
+        try:
+            out_u_unatt = json.loads(r_u_unatt.stdout)
+            if out_u_unatt.get("decision") != "deny" or "[DEFER_HUMAN_GATE]" not in str(out_u_unatt.get("reason") or ""):
+                errors.append(f"[HOOK_TEST_FAIL] guard_urls subagent expected [DEFER_HUMAN_GATE] deny, got {out_u_unatt}")
+        except Exception as e:
+            errors.append(f"[HOOK_TEST_FAIL] guard_urls subagent invalid JSON: {e}")
+
     ws_parent: str | None = None
     default_tmp_real = os.path.realpath(tempfile.gettempdir())
     if (
@@ -392,6 +471,99 @@ def run_hook_smoke_tests(errors: list[str], node_bin: str | None) -> None:
             if r_lazy.returncode != 0:
                 errors.append(f"[HUMAN_GATE_FAIL] lazy import violated on normal git status: {r_lazy.stderr}")
 
+            # Policy registry tamper guard (trusted_project_policies.json edit + Windows backslash/case path must be denied)
+            reg_path = str(fake_home / ".gemini" / "config" / "trusted_project_policies.json")
+            r_reg = subprocess.run(
+                [sys.executable, str(guard_edit)],
+                input=json.dumps({
+                    "toolCall": {"name": "write_file", "args": {"Path": reg_path, "Content": "{}"}},
+                    "workspacePaths": [str(ws_dir_v)],
+                    "cwd": str(ws_dir_v),
+                }),
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            if json.loads(r_reg.stdout).get("decision") != "deny":
+                errors.append(f"[HUMAN_GATE_FAIL] trusted_project_policies.json write must be denied, got {r_reg.stdout}")
+            win_reg_path = "\\".join(["C:", "TestHome", "Alice", ".gemini", "config", "Trusted_Project_Policies.json"])
+            if not hgd.is_protected_policy_registry_path(win_reg_path):
+                errors.append("[HUMAN_GATE_FAIL] Windows mixed-case backslash trusted_project_policies.json path was not protected")
+
+            # Phase-1.5 trusted project policy stubbed allow check
+            reg_file = fake_home / ".gemini" / "config" / "trusted_project_policies.json"
+            reg_file.parent.mkdir(parents=True, exist_ok=True)
+            reg_file.write_text(
+                json.dumps({
+                    "version": 1,
+                    "projects": [{
+                        "id": "ws_proj",
+                        "workspace_root": str(ws_dir_v),
+                        "match_subdirectories": False,
+                        "enabled": True,
+                        "allow_categories": ["git_discard"],
+                        "policy_text": "Allow deleting merged feature branches.",
+                        "rule_files": [],
+                    }],
+                }),
+                encoding="utf-8",
+            )
+            os.chmod(reg_file, 0o600)
+            res_p15 = hgd.evaluate_project_policy_override(
+                {
+                    "conversationId": "vp15",
+                    "transcriptPath": str(tp_p1),
+                    "workspacePaths": [str(ws_dir_v)],
+                    "cwd": str(ws_dir_v),
+                },
+                "run_command",
+                "git branch -D feat/merged-demo",
+                defer_category="git_discard",
+                policy_registry_path=str(reg_file),
+                decision_caller=lambda b, _k, _t: {
+                    "answers": {
+                        q: {"type": "noul", "noul": 0.99, "confidence": 0.99}
+                        for q in hgd.POLICY_QUESTION_IDS
+                    }
+                },
+            )
+            if res_p15 != {"decision": "allow"}:
+                errors.append(f"[HUMAN_GATE_FAIL] Phase-1.5 stubbed allow failed: {res_p15}")
+
+            # Stage A in-turn ask_question bridge -> force_ask
+            tp_ask_bridge = tmp / "tp_ask_bridge.jsonl"
+            tp_ask_bridge.write_text(
+                "\n".join([
+                    json.dumps({"step_index": 1, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "<USER_REQUEST>cleanup</USER_REQUEST>"}),
+                    json.dumps({
+                        "step_index": 2,
+                        "source": "MODEL",
+                        "type": "PLANNER_RESPONSE",
+                        "content": "Human Gate: git branch -D feat-old (pending_human_review)",
+                        "tool_calls": [{
+                            "name": "ask_question",
+                            "args": {
+                                "questions": json.dumps([{
+                                    "question": "Human Gate: git branch -D feat-old を実行しますか？",
+                                    "options": ["(Recommended) git branch -D feat-old を実行する", "保留（実行しない）"],
+                                }]),
+                            },
+                        }],
+                    }),
+                    json.dumps({"step_index": 3, "type": "GENERIC", "status": "DONE", "content": "A1: (Recommended) git branch -D feat-old を実行する"}),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            res_stage_a = hgd.evaluate_human_gate_override(
+                {"conversationId": "vp_stage_a", "transcriptPath": str(tp_ask_bridge)},
+                "run_command",
+                "git branch -D feat-old",
+                "DEFER",
+                decision_caller=_stub_ok,
+            )
+            if not isinstance(res_stage_a, dict) or res_stage_a.get("decision") != "force_ask":
+                errors.append(f"[HUMAN_GATE_FAIL] Stage A in-turn ask_question bridge expected force_ask, got {res_stage_a}")
+
             # Subprocess Phase 2 missing key -> force_ask, Hard DENY -> deny
             r_fk = subprocess.run(
                 [sys.executable, str(guard_cmd)],
@@ -422,29 +594,39 @@ def run_hook_smoke_tests(errors: list[str], node_bin: str | None) -> None:
         agy_state.mkdir(parents=True, exist_ok=True)
         stale_f = agy_state / "stale-old.count"
         stale_hg = agy_state / "stale-old.hgturn"
+        stale_p15 = agy_state / "stale-old.hgp15"
+        stale_ask = agy_state / "stale-old.hgask"
+        stale_intent = agy_state / "stale-old.intentgate"
         fresh_f = agy_state / "fresh-keep.stopgate"
         stale_f.write_text("3", encoding="utf-8")
         stale_hg.write_text('{"step": 1, "count": 2}', encoding="utf-8")
+        stale_p15.write_text('{"step": 1, "count": 1}', encoding="utf-8")
+        stale_ask.write_text('{"step": 1, "count": 1}', encoding="utf-8")
+        stale_intent.write_text('{"step": 1, "count": 1}', encoding="utf-8")
         fresh_f.write_text("1", encoding="utf-8")
         old_ts = os.path.getmtime(stale_f) - (20 * 86400)
-        os.utime(stale_f, (old_ts, old_ts))
-        os.utime(stale_hg, (old_ts, old_ts))
+        for sf in (stale_f, stale_hg, stale_p15, stale_ask, stale_intent):
+            os.utime(sf, (old_ts, old_ts))
 
-        # session_context.py test (n==0 injects systemMessage + prunes stale state, n==1 emits {})
+        # session_context.py test (n==0 injects systemMessage + prunes stale state + detects Split-Brain hubs, n==1 emits {})
+        daemon_dir = tmp / "daemon_split"
+        daemon_dir.mkdir()
+        (daemon_dir / "hub_1.json").write_text(json.dumps({"pid": os.getpid(), "httpPort": 1111, "lsVersion": "2.35"}), encoding="utf-8")
+        (daemon_dir / "hub_2.json").write_text(json.dumps({"pid": os.getppid() if os.getppid() != os.getpid() else os.getpid() + 1, "httpPort": 2222, "lsVersion": "2.35"}), encoding="utf-8")
         sess_py = scripts_dir / "session_context.py"
         r0 = subprocess.run(
             [sys.executable, str(sess_py)],
             input=json.dumps({"conversationId": "conv-smoke-1"}),
             capture_output=True,
             text=True,
-            env=env,
+            env={**env, "AGY_DAEMON_DIR": str(daemon_dir)},
         )
         r1 = subprocess.run(
             [sys.executable, str(sess_py)],
             input=json.dumps({"conversationId": "conv-smoke-1"}),
             capture_output=True,
             text=True,
-            env=env,
+            env={**env, "AGY_DAEMON_DIR": str(daemon_dir)},
         )
         try:
             o0 = json.loads(r0.stdout)
@@ -452,7 +634,17 @@ def run_hook_smoke_tests(errors: list[str], node_bin: str | None) -> None:
             sm = (((o0.get("injectSteps") or [{}])[0]).get("systemMessage") or {}).get("systemMessage", "")
             if "[agy-harness]" not in sm or o1 != {}:
                 errors.append(f"[HOOK_TEST_FAIL] session_context unexpected output: r0={o0}, r1={o1}")
-            if stale_f.exists() or stale_hg.exists() or not fresh_f.exists() or not (agy_state / ".last_gc").exists():
+            if os.getppid() > 0 and os.getppid() != os.getpid() and "SPLIT-BRAIN" not in sm:
+                errors.append(f"[HOOK_TEST_FAIL] session_context Split-Brain warning missing: {sm}")
+            if (
+                stale_f.exists()
+                or stale_hg.exists()
+                or stale_p15.exists()
+                or stale_ask.exists()
+                or stale_intent.exists()
+                or not fresh_f.exists()
+                or not (agy_state / ".last_gc").exists()
+            ):
                 errors.append(
                     f"[HOOK_TEST_FAIL] session_context GC failed: stale_exists={stale_f.exists()}, stale_hg_exists={stale_hg.exists()}, fresh_exists={fresh_f.exists()}"
                 )
@@ -1582,11 +1774,13 @@ def run_check() -> int:
                 if tname in (".DS_Store", "Thumbs.db") or tracked.endswith((".pyc", ".pyo")):
                     errors.append(f"[HYGIENE_FAIL] Unwanted OS/bytecode file tracked in git: {tracked}")
 
-    # 2. Rule byte limits
+    # 2. Rule byte limits (per-file < 24,000B and always-on total < 20,000B)
     rule_files = [
         p
         for p in REPO_ROOT.rglob("*")
-        if p.is_file() and ".git" not in p.parts and p.name in ("GEMINI.md", "AGENTS.md")
+        if p.is_file()
+        and ".git" not in p.parts
+        and (p.name in ("GEMINI.md", "AGENTS.md") or (p.parent.name == "rules" and p.suffix == ".md"))
     ]
     rule_sizes: dict[str, int] = {}
     for rf in sorted(rule_files):
@@ -1595,6 +1789,20 @@ def run_check() -> int:
         rule_sizes[rel] = size
         if size >= RULE_BYTE_LIMIT:
             errors.append(f"[BYTE_LIMIT] {rel} is {size} bytes (>= {RULE_BYTE_LIMIT})")
+
+    always_on_rule_files: list[str] = []
+    if (REPO_ROOT / "gemini" / "GEMINI.md").is_file():
+        always_on_rule_files.append("gemini/GEMINI.md")
+    for plugin_rule in sorted((REPO_ROOT / "gemini" / "config" / "plugins").glob("*/rules/*.md")):
+        txt_pr = plugin_rule.read_text(encoding="utf-8")
+        is_conditional = txt_pr.startswith("---\n") and "trigger: model_decision" in txt_pr.split("\n---\n", 1)[0]
+        if not is_conditional:
+            always_on_rule_files.append(plugin_rule.relative_to(REPO_ROOT).as_posix())
+    always_on_total = sum(rule_sizes.get(p, 0) for p in always_on_rule_files)
+    if always_on_total >= ALWAYS_ON_RULE_BUDGET:
+        errors.append(
+            f"[ALWAYS_ON_BUDGET] Total always-on rules ({always_on_total} B across {always_on_rule_files}) >= {ALWAYS_ON_RULE_BUDGET} B"
+        )
 
     # 3. Forbidden hardcoded path & secret scan across ALL files (including verify.py)
     scanned_files = 0
@@ -1874,6 +2082,24 @@ def run_check() -> int:
         )
         if not sample_agent.is_file() or "~/.gemini/" in sample_agent.read_text(encoding="utf-8")[:400]:
             errors.append("[INSTALL_TEST_FAIL] `~` in multi-agent-opinion.md frontmatter was not resolved")
+        sample_reviewer = (
+            tmp_home
+            / ".gemini"
+            / "config"
+            / "plugins"
+            / "multi-agent-kit"
+            / "skills"
+            / "multi-agent-opinion"
+            / "references"
+            / "reviewers"
+            / "zero-bias-reviewer.md"
+        )
+        if not sample_reviewer.is_file() or "audit-independence.md" not in sample_reviewer.read_text(encoding="utf-8")[:400] or "~/.gemini/" in sample_reviewer.read_text(encoding="utf-8")[:400]:
+            errors.append("[INSTALL_TEST_FAIL] `~` in on-demand reviewer frontmatter was not resolved to audit-independence.md")
+        if not (tmp_home / ".gemini" / "commands" / "antigravity-setup.toml").is_file():
+            errors.append("[INSTALL_TEST_FAIL] commands/antigravity-setup.toml was not installed")
+        if not (tmp_home / ".gemini" / "config" / "trusted_project_policies.example.json").is_file():
+            errors.append("[INSTALL_TEST_FAIL] trusted_project_policies.example.json was not installed")
 
         subprocess.run(
             [sys.executable, str(REPO_ROOT / "scripts" / "uninstall.py"), "--target-home", str(tmp_home)],
@@ -1901,6 +2127,9 @@ def run_check() -> int:
         "yaml_frontmatters_validated": yaml_fm_count,
         "python_files_compiled": py_count,
         "rule_byte_sizes": rule_sizes,
+        "always_on_rule_files": always_on_rule_files,
+        "always_on_rule_bytes": always_on_total,
+        "always_on_rule_budget": ALWAYS_ON_RULE_BUDGET,
         "rule_byte_limit": RULE_BYTE_LIMIT,
         "error_count": len(errors),
         "errors": errors,

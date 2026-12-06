@@ -1,16 +1,18 @@
 {
   "name": "agy-harness",
-  "displayName": "AGY Harness (実装規律 & スマート安全ガードレール)",
-  "version": "1.8.0",
-  "description": "実装規律 (§4〜§11)、パッケージサプライチェーン保護 (pnpm/uv強制)、ワークスペース内安全rm許容＆非ブロッキング [DEFER_HUMAN_GATE]、Gemini Decision 1 による Human Gate 第2フェーズ承認自動検証、テスト改ざん検知、信頼境界ドメインガード、軽量セッションGrounding注入、Antigravity v2.30+ 対応スマート完了ゲートを提供するコアハーネス。",
+  "displayName": "AGY Harness",
+  "version": "2.0.0",
+  "description": "Implementation & safety discipline (§4-§11) plus 6 mechanical lifecycle hooks: workspace/worktree-aware rm guard, Phase-1.5 trusted project policies & Phase-2/Stage-A Gemini Decision 1 Human Gate, ask-question-guard, SessionStart grounding & Split-Brain detection, test-integrity guard, trust-boundary guard, and smart completion gate.",
   "author": {
     "name": "Haratakeshi",
     "url": "https://github.com/Haratakeshi"
   },
   "repository": "https://github.com/Haratakeshi/antigravity-multiagent-setup-ja",
+  "license": "MIT",
+  "keywords": ["harness", "hooks", "safety", "tdd", "supply-chain", "human-gate", "antigravity"],
   "suggestedPrompts": [
-    "second-opinion-lite で現在の git diff をコンテキスト汚染ゼロで高速監査して",
-    "現在の変更範囲の波及影響とテストの境界値網羅性を確認して",
-    "パッケージ依存関係を pnpm / uv の固定バージョン規律に沿って更新して"
+    "Run second-opinion-lite on my current git diff",
+    "Verify current workspace files follow package-supply-chain and §4.8 staging rules",
+    "Explain why a command was deferred to Human Gate"
   ]
 }

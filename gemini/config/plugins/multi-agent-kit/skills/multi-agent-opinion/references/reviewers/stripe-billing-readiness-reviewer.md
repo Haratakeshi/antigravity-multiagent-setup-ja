@@ -3,15 +3,12 @@ name: stripe-billing-readiness-reviewer
 inheritCustomizations: false
 excludeDefaultComponents: true
 rules:
-  - ~/.gemini/config/plugins/multi-agent-kit/rules/AGENTS.md
+  - ~/.gemini/config/plugins/multi-agent-kit/rules/audit-independence.md
 description: Stripe payment & subscription production readiness, webhook signature verification, idempotency, dunning/refunds, server-side gating, and billing portal audit specialist
 model: flash
 tools:
-  - view_file
-  - grep_search
-  - list_dir
+  - read_file
   - search_web
-  - read_url_content
   - send_message
 subagent: true
 ---

@@ -3,15 +3,12 @@ name: visual-verification-reviewer
 inheritCustomizations: false
 excludeDefaultComponents: true
 rules:
-  - ~/.gemini/config/plugins/multi-agent-kit/rules/AGENTS.md
+  - ~/.gemini/config/plugins/multi-agent-kit/rules/audit-independence.md
 description: Visual screenshot analysis and goal verification audit specialist. Inspects captured screenshots, rigorously validates each requirement against visual facts, and issues a CRITICAL rejection if any single criterion fails.
 model: flash
 tools:
-  - view_file
-  - grep_search
-  - list_dir
+  - read_file
   - search_web
-  - read_url_content
   - send_message
 subagent: true
 ---

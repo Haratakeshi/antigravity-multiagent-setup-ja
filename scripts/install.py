@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
-"""Portable installer for antigravity-multiagent-setup-ja.
+"""Portable installer for antigravity-multiagent-setup-ja (v2.0).
 
 Features:
 - Zero third-party dependencies (Python 3.9+ standard library only)
-- `--check`: Inspects target machine capabilities (Python, Node, pnpm, uv, Claude CLI, existing ~/.gemini)
+- `--check`: Inspects target machine capabilities (Python, Node, pnpm, uv, Claude CLI, Phase-1.5/2 Human Gate)
 - `--dry-run`: Previews all file operations without writing anything
 - Persistent baseline backup (`~/.gemini/backups/setup-baseline/`) that preserves the user's true
   pre-install state across repeated `install.py` runs and tracks newly created files for clean uninstall
 - Ignores `__pycache__`, `*.pyc`, `*.pyo`, and `.DS_Store` when copying or backing up
-- Dynamically resolves `~` rule paths in custom agent frontmatter for target `$HOME`
+- Dynamically resolves `~` rule paths in custom agent & on-demand reviewer frontmatters for target `$HOME`
 - Adapts hook runner (`python3` vs `python`) on Windows if `python3` alias is absent
-- Never clobbers `~/.gemini/config/config.json`
+- Never clobbers `~/.gemini/config/config.json`, `trusted_project_policies.json`, or `allowed_domains.local.txt`
 """
 from __future__ import annotations
 
@@ -43,6 +43,15 @@ SKILLS = [
     "antigravity-project-setup",
 ]
 
+COMMANDS = [
+    "antigravity-setup.toml",
+]
+
+CONFIG_TEMPLATES = [
+    "trusted_project_policies.example.json",
+    "allowed_domains.local.example.txt",
+]
+
 IGNORE_PATTERNS = shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo", ".DS_Store")
 BASELINE_DIR_NAME = "setup-baseline"
 
@@ -69,6 +78,17 @@ def inspect_environment(target_home: Path) -> dict:
                 entry = pmap.get(pname)
                 if isinstance(entry, dict) and entry.get("enabled") is False:
                     disabled_plugins.append(pname)
+        except Exception:
+            pass
+
+    trusted_policy_file = gemini_dir / "config" / "trusted_project_policies.json"
+    trusted_policy_enabled_count = 0
+    if trusted_policy_file.is_file():
+        try:
+            tcfg = json.loads(trusted_policy_file.read_text(encoding="utf-8"))
+            for item in tcfg.get("projects") or []:
+                if isinstance(item, dict) and item.get("enabled") is True:
+                    trusted_policy_enabled_count += 1
         except Exception:
             pass
 
@@ -147,20 +167,27 @@ def inspect_environment(target_home: Path) -> dict:
         "claude_cli": claude_bin,
         "claude_commercial_api_configured": has_commercial_claude_api,
         "claude_fallback_mode": (
-            "default: native_antigravity_opus_5_5_high (ask-opus) | explicit_human_ask_fable: enabled (commercial_api --bare)"
+            "default: native_antigravity_opus_high (dynamic ask-opus/planning-advisor) | explicit_human_ask_fable: enabled (commercial_api --bare)"
             if (claude_bin and has_commercial_claude_api)
-            else "default: native_antigravity_opus_5_5_high (ask-opus) | explicit_human_ask_fable: blocked_until_anthropic_api_key_set (ToS protection)"
+            else "default: native_antigravity_opus_high (dynamic ask-opus/planning-advisor) | explicit_human_ask_fable: blocked_until_anthropic_api_key_set (ToS protection)"
         ),
         "gemini_decision_api_configured": has_gemini_decision_api,
         "human_gate_mode": (
-            "phase2_auto_allow (gemini-decision-1)"
+            "phase2_auto_allow + stage_a_ask_bridge (gemini-decision-1)"
             if has_gemini_decision_api
             else "phase2_fallback_force_ask (optional: set GEMINI_API_KEY in ~/.gemini/.env for auto-allow)"
+        ),
+        "trusted_project_policies_configured": trusted_policy_enabled_count > 0,
+        "phase15_project_policy_mode": (
+            f"enabled ({trusted_policy_enabled_count} project(s) in trusted_project_policies.json)"
+            if (trusted_policy_enabled_count > 0 and has_gemini_decision_api)
+            else "inactive (optional: copy trusted_project_policies.example.json -> trusted_project_policies.json & set GEMINI_API_KEY)"
         ),
         "target_home": str(target_home),
         "existing_gemini_md": (gemini_dir / "GEMINI.md").is_file(),
         "existing_plugins": [p for p in PLUGINS if (gemini_dir / "config" / "plugins" / p).exists()],
         "existing_skills": [s for s in SKILLS if (gemini_dir / "config" / "skills" / s).exists()],
+        "existing_commands": [c for c in COMMANDS if (gemini_dir / "commands" / c).exists()],
         "previously_disabled_plugins": disabled_plugins,
     }
 
@@ -242,14 +269,23 @@ def patch_installed_paths(gemini_dir: Path, target_home: Path, env_info: dict, d
     if dry_run:
         return
 
-    resolved_rule = (gemini_dir / "config" / "plugins" / "multi-agent-kit" / "rules" / "AGENTS.md").resolve().as_posix()
-    agents_dir = gemini_dir / "config" / "plugins" / "multi-agent-kit" / "agents"
-    if agents_dir.is_dir():
-        for md in agents_dir.glob("*.md"):
+    mak_dir = gemini_dir / "config" / "plugins" / "multi-agent-kit"
+    resolved_audit_rule = (mak_dir / "rules" / "audit-independence.md").resolve().as_posix()
+    rule_md_dirs = [
+        mak_dir / "agents",
+        mak_dir / "skills" / "multi-agent-opinion" / "references" / "reviewers",
+    ]
+    for md_dir in rule_md_dirs:
+        if not md_dir.is_dir():
+            continue
+        for md in md_dir.glob("*.md"):
             txt = md.read_text(encoding="utf-8")
             updated = txt.replace(
+                "~/.gemini/config/plugins/multi-agent-kit/rules/audit-independence.md",
+                resolved_audit_rule,
+            ).replace(
                 "~/.gemini/config/plugins/multi-agent-kit/rules/AGENTS.md",
-                resolved_rule,
+                resolved_audit_rule,
             )
             if updated != txt:
                 md.write_text(updated, encoding="utf-8")
@@ -331,6 +367,8 @@ def main() -> int:
     ]
     managed_targets.extend(gemini_dir / "config" / "plugins" / p for p in PLUGINS)
     managed_targets.extend(gemini_dir / "config" / "skills" / s for s in SKILLS)
+    managed_targets.extend(gemini_dir / "commands" / c for c in COMMANDS)
+    managed_targets.extend(gemini_dir / "config" / t for t in CONFIG_TEMPLATES)
 
     want_process_gate = not args.without_process_gate
     enable_process_gate = bool(want_process_gate and env_info["node"])
@@ -353,7 +391,7 @@ def main() -> int:
         if not handoff_dst.exists():
             shutil.copy2(PAYLOAD_GEMINI / "HANDOFF.template.md", handoff_dst)
 
-    # 3. Install 4 plugins & 4 standalone skills
+    # 3. Install 4 plugins, 4 standalone skills, slash commands, and example config templates
     installed_files = 1
     for p in PLUGINS:
         installed_files += copy_tree_clean(
@@ -367,6 +405,22 @@ def main() -> int:
             gemini_dir / "config" / "skills" / s,
             args.dry_run,
         )
+    for c in COMMANDS:
+        src_cmd = PAYLOAD_GEMINI / "commands" / c
+        if src_cmd.is_file():
+            installed_files += 1
+            if not args.dry_run:
+                dst_cmd = gemini_dir / "commands" / c
+                dst_cmd.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src_cmd, dst_cmd)
+    for t in CONFIG_TEMPLATES:
+        src_tmpl = PAYLOAD_GEMINI / "config" / t
+        if src_tmpl.is_file():
+            installed_files += 1
+            if not args.dry_run:
+                dst_tmpl = gemini_dir / "config" / t
+                dst_tmpl.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src_tmpl, dst_tmpl)
 
     # 4. Install project bootstrapper (`~/.agent/antigravity-project-setup`)
     if not args.skip_project_bootstrapper and PAYLOAD_TOOLS.is_dir():
@@ -412,6 +466,8 @@ def main() -> int:
         "installed_file_count": installed_files,
         "plugins_installed": PLUGINS,
         "skills_installed": SKILLS,
+        "commands_installed": COMMANDS,
+        "config_templates_installed": CONFIG_TEMPLATES,
         "project_bootstrapper_installed": not args.skip_project_bootstrapper,
         "process_review_gate": process_gate_status,
         "claude_code_skills": claude_skill_status,
@@ -422,6 +478,7 @@ def main() -> int:
             "claude_mode": env_info["claude_fallback_mode"],
             "gemini_decision_api_configured": env_info["gemini_decision_api_configured"],
             "human_gate_mode": env_info["human_gate_mode"],
+            "phase15_project_policy_mode": env_info["phase15_project_policy_mode"],
             "pnpm_found": bool(env_info["pnpm"]),
             "uv_found": bool(env_info["uv"]),
             "node_found": bool(env_info["node"]),

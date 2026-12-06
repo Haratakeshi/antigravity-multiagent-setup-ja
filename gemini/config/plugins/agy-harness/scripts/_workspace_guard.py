@@ -1,10 +1,13 @@
 """Shared safe temp/scratch/workspace path validation helpers for agy-harness PreToolUse hooks."""
+from __future__ import annotations
+
 import fnmatch
 import os
 import re
 import sys
 
 IS_DARWIN = sys.platform == "darwin"
+IS_CASE_INSENSITIVE = IS_DARWIN or os.name == "nt"
 
 FORBIDDEN_TMP_CHARS = frozenset("$`\n\r\x00~*?[]{}()\\|;&<> \t")
 FORBIDDEN_WS_CHARS = frozenset("$`\n\r\x00~*?[]{}()\\|;&<>")
@@ -40,9 +43,17 @@ MAX_SUBDIR_ANCHOR_COUNT = 10000
 MAX_SUBDIR_ENTRY_SCAN = 20000
 
 
+def safe_fnmatchcase(name: str, pat: str, *, on_error: bool = False) -> bool:
+    """Python 3.9-safe fnmatchcase wrapper (guards against re.error on reversed ranges like '[t-c]')."""
+    try:
+        return fnmatch.fnmatchcase(name, pat)
+    except re.error:
+        return on_error
+
+
 def norm_cmp_path(path: str) -> str:
-    """Normalize path string for platform case semantics (case-insensitive on macOS APFS/HFS+)."""
-    return path.lower() if IS_DARWIN else path
+    """Normalize path string for platform case semantics (case-insensitive on macOS and Windows)."""
+    return path.lower() if IS_CASE_INSENSITIVE else path
 
 
 def same_or_under_path(path: str, prefix: str) -> bool:
@@ -382,7 +393,7 @@ def validate_workspace_rel_subpath(
             len(parent_parts) == 2
             and parent_parts[0].lower() == ".worktrees"
             and any(
-                fnmatch.fnmatchcase(prot, leaf.lower())
+                safe_fnmatchcase(prot, leaf.lower(), on_error=False)
                 for prot in (PROTECTED_WS_LEAF_EXACT | {".env.local", ".env.production"})
             )
         ):
@@ -418,7 +429,7 @@ def validate_workspace_rel_subpath(
                     for cnt, entry in enumerate(it, 1):
                         if cnt > MAX_GLOB_SCAN_ENTRIES:
                             return False
-                        if fnmatch.fnmatchcase(entry.name.lower(), leaf_low):
+                        if safe_fnmatchcase(entry.name.lower(), leaf_low, on_error=False):
                             if entry.is_symlink():
                                 return False
                             if is_protected_ws_leaf(entry.name):

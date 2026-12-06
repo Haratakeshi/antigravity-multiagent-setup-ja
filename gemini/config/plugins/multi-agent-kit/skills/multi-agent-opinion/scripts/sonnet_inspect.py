@@ -7,6 +7,8 @@ Compliance & Billing Guardrails:
    in env or `~/.gemini/.env`, or Bedrock/Vertex/Foundry). Consumer `claude.ai` OAuth is strictly blocked.
 3. Runs `claude --bare -p` with `CLAUDE_CODE_OAUTH_TOKEN` stripped so Keychain/OAuth tokens are never read.
 """
+from __future__ import annotations
+
 import argparse
 import faulthandler
 import json

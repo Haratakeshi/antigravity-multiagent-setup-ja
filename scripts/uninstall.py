@@ -12,7 +12,7 @@ import shutil
 import sys
 from pathlib import Path
 
-from install import BASELINE_DIR_NAME, PLUGINS, SKILLS
+from install import BASELINE_DIR_NAME, COMMANDS, CONFIG_TEMPLATES, PLUGINS, SKILLS
 
 
 def remove_path(p: Path) -> None:
@@ -90,10 +90,13 @@ def main() -> int:
                 if top_name not in keep_top_dirs and top_dir.is_dir() and not any(top_dir.iterdir()):
                     top_dir.rmdir()
     else:
-        # Fallback if baseline manifest was manually deleted: remove managed plugins & skills
-        fallback_targets = [gemini_dir / "config" / "plugins" / p for p in PLUGINS] + [
-            gemini_dir / "config" / "skills" / s for s in SKILLS
-        ]
+        # Fallback if baseline manifest was manually deleted: remove managed plugins, skills, commands, & templates
+        fallback_targets = (
+            [gemini_dir / "config" / "plugins" / p for p in PLUGINS]
+            + [gemini_dir / "config" / "skills" / s for s in SKILLS]
+            + [gemini_dir / "commands" / c for c in COMMANDS]
+            + [gemini_dir / "config" / t for t in CONFIG_TEMPLATES]
+        )
         for t in fallback_targets:
             if t.exists():
                 removed.append(t.relative_to(target_home).as_posix())

@@ -1,8 +1,11 @@
 {
   "name": "multi-agent-kit",
-  "displayName": "Multi-Agent Opinion Kit (Tier 0〜3 リスク比例複眼監査 & PDCA)",
-  "version": "1.5.0",
-  "description": "監査独立性規律 (§3)、変更リスクに応じた Tier 0〜3 スケーリング（軽微変更即時完了 / 実装出口ゲート / ドメイン選抜3〜6体 / リリース前フル15+3体）による 3-Strike PDCA パイプライン (multi-agent-opinion)、固着打破の事実観察 (mindfulness)、視覚ゼロトレランス検証 (visual-verification-loop) を提供します。",
+  "displayName": "Multi-Agent Opinion Kit (Tier 0〜3 リスク比例複眼監査 & オンデマンド専門20体)",
+  "version": "2.0.0",
+  "description": "条件発火 (trigger: model_decision) の監査独立性規律 (§3)、変更リスクに応じた Tier 0〜3 スケーリング（軽微変更即時完了 / 実装出口ゲート / ドメイン選抜2〜6体 / リリース前フル15+3体）、常駐コア4体＋オンデマンド専門レビュアー20体（references/reviewers/*.md）による 3-Strike PDCA パイプライン (multi-agent-opinion)、固着打破の事実観察 (mindfulness)、視覚ゼロトレランス検証 (visual-verification-loop) を提供します。",
+  "rules": [
+    "rules/audit-independence.md"
+  ],
   "author": {
     "name": "Haratakeshi",
     "url": "https://github.com/Haratakeshi"
@@ -10,7 +13,7 @@
   "repository": "https://github.com/Haratakeshi/antigravity-multiagent-setup-ja",
   "suggestedPrompts": [
     "multi-agent-opinion (Tier 2 モードA) で現在の実装差分に関連する専門レビュアーを選抜して監査して",
-    "multi-agent-opinion (Tier 3 フルゲート) でリリース前の全15+3体クリーンルーム監査を実行して",
+    "multi-agent-opinion (Tier 3 フルゲート) でリリース前の全専門レビュアー＋Stage 2 クリーンルーム監査を実行して",
     "visual-verification-loop で現在の画面スクリーンショットが合格基準を満たすか検証して"
   ]
 }

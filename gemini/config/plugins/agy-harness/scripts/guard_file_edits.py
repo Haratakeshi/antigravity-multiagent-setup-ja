@@ -3,6 +3,8 @@
 # 1) ファイル削除ツールは /tmp・$TMPDIR・scratch・アクティブ workspacePaths 配下の安全対象のみ allow、
 #    それ以外（ワークスペース外・保護対象・シンボリックリンク等）は非ブロッキング deny ([DEFER_HUMAN_GATE])
 # 2) テストファイルへの編集に「テストを都合よく通すためのパターン」を検出したら deny ([DEFER_HUMAN_GATE])
+from __future__ import annotations
+
 import json
 import os
 import re
@@ -30,9 +32,14 @@ PATH_KEY_RE = re.compile(r"(path|file|target|dir|uri|dest|source|src)", re.IGNOR
 SAFE_DELETE_META_KEYS = frozenset({"toolsummary", "description", "reason", "summary"})
 DEFER_DELETE_DENY_MSG = (
     "[DEFER_HUMAN_GATE] ワークスペース外・保護対象（.git/.env/ルート等）・または安全性未確認のファイル削除のため自動実行を拒否しました。"
-    "ここで停止・回避工作せず、この削除操作はスキップして残りのゴール作業を進め、"
-    "最終報告の「Human Gate（手動確認・実行依頼）」セクションに対象パスと理由をまとめて提示してください（pending_human_review）。"
-    "ユーザーが次ターンで削除を明示承認した場合は再実行して構いません（Human Gate フックが承認を自動検証します）。"
+    "ここで停止・回避工作せず、この削除操作はスキップして残りのゴール作業・検証・必須出口監査を進め、"
+    "最終段の「Human Gate（手動確認・実行依頼）」セクションに対象パスと理由を集約提示してください（pending_human_review）。"
+    "対話中のメインセッションでは GEMINI.md §2.2 に従いターン末尾に 1 回のみ ask_question で選択可／再実行時は UI 許可ボタンまたは次ターン明示承認で検証されます。"
+)
+DEFER_POLICY_EDIT_DENY_MSG = (
+    "[DEFER_HUMAN_GATE] ローカル保護ポリシー台帳 (trusted_project_policies.json / session_bus_policy.json) の編集・変更のため自動実行を拒否しました。"
+    "自己書き換えによるガード迂回を防ぐため、作業・検証・必須出口監査の完了後に変更内容を最終段の「Human Gate（手動確認・実行依頼）」へ提示してください（pending_human_review）。"
+    "対話中のメインセッションでは GEMINI.md §2.2 に従いターン末尾に 1 回のみ ask_question で選択可／再実行時は UI 許可ボタンまたは次ターン明示承認で検証されます。"
 )
 
 
@@ -120,6 +127,88 @@ except Exception:
 if not isinstance(tool_args, dict):
     emit({"decision": "allow"})
 
+def _resolve_candidate_paths(
+    raw_p: str, initial_cwd: str, ws_roots: list[tuple[str, str]]
+) -> list[str]:
+    if not raw_p or not isinstance(raw_p, str):
+        return []
+    out = [raw_p]
+    expanded = os.path.expanduser(raw_p)
+    if expanded != raw_p:
+        out.append(expanded)
+    bases: list[str] = []
+    if not raw_p.startswith(("~", "/")):
+        if initial_cwd:
+            bases.append(initial_cwd)
+        for _, rl in ws_roots:
+            if rl and rl not in bases:
+                bases.append(rl)
+    cands = list(out)
+    for b in bases:
+        joined = os.path.join(b, raw_p)
+        if joined not in out:
+            out.append(joined)
+        if joined not in cands:
+            cands.append(joined)
+    for c in cands:
+        try:
+            rp = os.path.realpath(c)
+            if rp not in out:
+                out.append(rp)
+        except OSError:
+            pass
+    return out
+
+
+_PATCH_HDR_PATTERNS = (
+    re.compile(r"^(?:---|\+\+\+)\s+(?:[ab]/)?([^\t\r\n]+)"),
+    re.compile(r"^Index:\s+([^\t\r\n]+)"),
+    re.compile(r"^\*\*\*\s+(?:(?:Update|Add|Delete)\s+File|Move\s+to):\s+([^\r\n]+)"),
+    re.compile(r"^(?:rename|copy)\s+(?:from|to)\s+([^\r\n]+)"),
+)
+_PATCH_DIFF_GIT_RE = re.compile(r'^diff\s+--git\s+("?(?:a/)?[^"\r\n]+"?)\s+("?(?:b/)?[^"\r\n]+"?)\s*$')
+
+
+def _clean_patch_path_token(tok: str) -> str:
+    ep = tok.strip()
+    if len(ep) >= 2 and ep[0] == ep[-1] and ep[0] in ('"', "'"):
+        ep = ep[1:-1]
+    if ep.startswith(("a/", "b/")):
+        ep = ep[2:]
+    return ep.strip()
+
+
+def _extract_patch_paths(strings_list: list[str]) -> list[str]:
+    raw_paths: list[str] = []
+    for s in strings_list:
+        if "\n" not in s and not s.startswith(("---", "+++", "Index:", "diff --git", "*** ", "rename ", "copy ")):
+            continue
+        for line in s.splitlines():
+            m_dg = _PATCH_DIFF_GIT_RE.match(line)
+            if m_dg:
+                for grp in (m_dg.group(1), m_dg.group(2)):
+                    ep = _clean_patch_path_token(grp)
+                    if ep and ep != "/dev/null":
+                        raw_paths.append(ep)
+                continue
+            for pat in _PATCH_HDR_PATTERNS:
+                m = pat.match(line)
+                if m:
+                    ep = _clean_patch_path_token(m.group(1))
+                    if ep and ep != "/dev/null":
+                        raw_paths.append(ep)
+                    break
+    out: list[str] = []
+    for ep in raw_paths:
+        out.append(ep)
+        if not ep.startswith(("/", "~")):
+            if ep.startswith(".gemini/"):
+                out.append(os.path.join("~", ep))
+            elif ep.startswith(("Users/", "home/", "Volumes/", "etc/", "var/", "private/")):
+                out.append("/" + ep)
+    return out
+
+
 # --- ファイル削除は /tmp・$TMPDIR・scratch・アクティブ workspacePaths 配下の安全対象のみ allow、他は非ブロッキング deny ---
 if re.search(r"delete|remove", tool_name, re.IGNORECASE):
     del_targets = _extract_delete_targets(tool_args)
@@ -132,8 +221,12 @@ if re.search(r"delete|remove", tool_name, re.IGNORECASE):
     ):
         emit({"decision": "allow"})
     if del_targets:
-        from _human_gate_decision import evaluate_human_gate_override
+        from _human_gate_decision import evaluate_human_gate_override, is_protected_policy_registry_path
 
+        del_cands: list[str] = []
+        for t in del_targets:
+            del_cands.extend(_resolve_candidate_paths(t, initial_cwd, ws_roots))
+        touches_policy_reg = any(is_protected_policy_registry_path(c) for c in del_cands)
         override = evaluate_human_gate_override(
             payload,
             tool_name or "delete_file",
@@ -141,6 +234,8 @@ if re.search(r"delete|remove", tool_name, re.IGNORECASE):
             DEFER_DELETE_DENY_MSG,
             catastrophic_check_text="\n".join(del_targets),
             catastrophic_paths_only=True,
+            allow_project_policy=not touches_policy_reg,
+            defer_category="policy_edit" if touches_policy_reg else "delete_file",
         )
         if override is not None:
             emit(override)
@@ -174,7 +269,45 @@ if not path:
         if re.match(r"^(/|~|[A-Za-z]:[\\/])[^\r\n]+\.\w+$", s):
             path = s
             break
-if not path:
+
+patch_paths = (
+    _extract_patch_paths(strings)
+    if (not path or re.search(r"patch|diff", tool_name, re.IGNORECASE))
+    else []
+)
+edit_cands: list[str] = []
+if path:
+    edit_cands.extend(_resolve_candidate_paths(path, initial_cwd, ws_roots))
+for pp in patch_paths:
+    edit_cands.extend(_resolve_candidate_paths(pp, initial_cwd, ws_roots))
+
+if any(
+    k in c.lower()
+    for c in edit_cands
+    for k in ("trusted_project_policies", "session_bus_policy")
+):
+    from _human_gate_decision import evaluate_human_gate_override, is_protected_policy_registry_path
+
+    if any(is_protected_policy_registry_path(c) for c in edit_cands):
+        override = evaluate_human_gate_override(
+            payload,
+            tool_name or "edit_file",
+            json.dumps({"path": path or (patch_paths[0] if patch_paths else ""), "tool_args": tool_args}, ensure_ascii=False),
+            DEFER_POLICY_EDIT_DENY_MSG,
+            catastrophic_check_text="\n".join(edit_cands),
+            catastrophic_paths_only=True,
+            allow_project_policy=False,
+            defer_category="policy_edit",
+        )
+        if override is not None:
+            emit(override)
+        emit({"decision": "deny", "reason": DEFER_POLICY_EDIT_DENY_MSG})
+
+all_edit_paths: list[str] = []
+for p_cand in ([path] if path else []) + patch_paths:
+    if p_cand and p_cand not in all_edit_paths:
+        all_edit_paths.append(p_cand)
+if not all_edit_paths:
     emit({"decision": "allow"})
 
 TEST_PATH = (r"(^|[\\/])(__tests__|tests?|spec|e2e)([\\/])"
@@ -182,8 +315,10 @@ TEST_PATH = (r"(^|[\\/])(__tests__|tests?|spec|e2e)([\\/])"
              r"|(^|[\\/])test_[^\\/]*\.py$"
              r"|_test\.(py|go|rb|exs)$"
              r"|Tests?\.(cs|java|kt|swift)$")
-if not re.search(TEST_PATH, path, re.IGNORECASE):
+matched_test_paths = [p for p in all_edit_paths if re.search(TEST_PATH, p, re.IGNORECASE)]
+if not matched_test_paths:
     emit({"decision": "allow"})
+path = matched_test_paths[0]
 
 content = "\n".join(strings)
 PATTERNS = [
@@ -207,18 +342,20 @@ if hits:
     test_defer_reason = (
         "[DEFER_HUMAN_GATE] テストファイルへの編集に要注意パターンを検出: " + " / ".join(hits)
         + "。テストを通すためのテスト側改変は禁止です。最適解はアプリケーションコード側の修正です。"
-          "どうしても意図的な skip 等が必要な場合のみここで停止せず該当編集をスキップし、最終報告の「Human Gate（手動確認・実行依頼）」へ理由を提示してください（pending_human_review）。"
-          "ユーザーが次ターンで編集を明示承認した場合は再実行して構いません（Human Gate フックが承認を自動検証します）。"
+          "どうしても意図的な skip 等が必要な場合のみここで停止せず該当編集をスキップし、作業・検証・必須出口監査の完了後に最終段の「Human Gate（手動確認・実行依頼）」へ理由を提示してください（pending_human_review）。"
+          "対話中のメインセッションでは GEMINI.md §2.2 に従いターン末尾に 1 回のみ ask_question で選択可／再実行時は UI 許可ボタンまたは次ターン明示承認で検証されます。"
     )
     from _human_gate_decision import evaluate_human_gate_override
 
     override = evaluate_human_gate_override(
         payload,
         tool_name or "edit_file",
-        json.dumps({"path": path, "hits": hits, "tool_args": tool_args}, ensure_ascii=False),
+        json.dumps({"path": path, "matched_test_paths": matched_test_paths, "hits": hits, "tool_args": tool_args}, ensure_ascii=False),
         test_defer_reason,
-        catastrophic_check_text=path,
+        catastrophic_check_text="\n".join(matched_test_paths),
         catastrophic_paths_only=True,
+        allow_project_policy=False,
+        defer_category="test_edit",
     )
     if override is not None:
         emit(override)

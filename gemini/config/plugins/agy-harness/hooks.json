@@ -42,7 +42,7 @@
     ]
   },
   "session-grounding": {
-    "PreInvocation": [
+    "SessionStart": [
       {
         "type": "command",
         "command": "python3 ./scripts/session_context.py",
@@ -56,6 +56,20 @@
         "type": "command",
         "command": "python3 ./scripts/stop_selfreview.py",
         "timeout": 10
+      }
+    ]
+  },
+  "ask-question-guard": {
+    "PreToolUse": [
+      {
+        "matcher": "ask_question",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ./scripts/guard_ask_question.py",
+            "timeout": 10
+          }
+        ]
       }
     ]
   }

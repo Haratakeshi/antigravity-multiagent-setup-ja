@@ -19,7 +19,7 @@ flowchart TD
 
     subgraph Loop["【Visual PDCA Iteration (最大3ラウンド)】"]
         direction TB
-        Shot["【Step 2】スクリーンショット撮影\n(cdp-relay / 内蔵 browser サブエージェント / Playwright / OS撮影)\n➔ scratch 領域へ保存"]
+        Shot["【Step 2】スクリーンショット撮影\n(ローカル: 内蔵 browser・Playwright / 認証必須: cdp-relay / OS撮影)\n➔ scratch 領域へ保存"]
         Invoke["【Step 3】visual-verification-reviewer 起動\n(クリーンルーム入力: 画像パス ＋ Criteria)"]
         Analyze["【Step 4】サブエージェント独立画像解析\n(直接視覚判定)"]
         Judge{"合否判定\n(1項目でも FAIL ?)"}
@@ -61,7 +61,7 @@ flowchart TD
 - [CRIT-01] ヘッダータイトル: 画面上部に "XXXX" のテキストが明瞭に表示されていること。
 - [CRIT-02] アクションボタン: 画面下部に配置され、他の要素と重なっていないこと。
 - [CRIT-03] レイアウト・余白: 左右のマージンが均等に確保され、画面端で要素が切れていないこと。
-- [CRIT-04] デバッグ表示排除: 一時的な枠線やダミーテキスト（Lorem ipsum）が残存していないこと。
+- [CRIT-04] デバッグ表示排除: 一時的な赤い枠線やダミーテキスト（Lorem ipsum）が残存していないこと。
 ```
 
 ### Step 2: スクリーンショットの撮影と保存（GEMINI.md §2.3 準拠）
@@ -69,14 +69,15 @@ flowchart TD
 > [!WARNING]
 > Chrome / Edge 144+ における MCP `chrome_devtools` / `edge_devtools` 直結はモーダル承認ダイアログでデッドロックするため使用禁止です。
 
-対象環境に応じて以下のいずれかでスクリーンショットを取得します：
-- **パターン A（推奨・全環境共通）**: Antigravity 標準内蔵の **`browser` サブエージェント**、または Playwright 等の E2E ランナーで対象 URL を開いてスクリーンショットを保存する。
-- **パターン B（`cdp-relay` 導入環境）**: MCP `cdp-relay` の `screenshot` ツール（または `browser` CLI）で既存プロファイル画面を撮影する。
+検証対象の認証要否（`GEMINI.md §2.3`）に応じて以下を使い分けてスクリーンショットを取得します：
+- **パターン A（ローカル開発・認証不要UI検証［デフォルト］）**: `localhost` / `127.0.0.1` やログイン不要ページは、Antigravity 標準内蔵の **`browser` サブエージェント**（`Model: "flash"`）、または Playwright 等の E2E ランナーで対象 URL を開いてスクリーンショットを保存する。
+- **パターン B（認証必須・ログイン済みプロファイルが必要な外部ブラウザ検証）**: ログイン済みセッション・SSO/Passkey・特定プロファイルが必要な Web サービス（または実ログイン連携が必要な画面）のみ、導入環境の MCP `cdp-relay` 等で外部ブラウザの画面を撮影する。
 - **パターン C（ネイティブアプリ / macOS）**: `screencapture -x <appDataDir>/brain/<conversation-id>/scratch/visual_proof_r1.png` 等で撮影する。
 
-### Step 3: サブエージェント呼び出し (`invoke_subagent`)
+### Step 3: サブエージェント呼び出し (`define_subagent` → `invoke_subagent` / または `carbon-verifier`)
 
 親エージェントの思考プロセスや言い訳は一切渡さず、純粋な「画像の絶対パス」と「Step 1 で定義した合格基準リスト」のみを渡します。
+`visual-verification-reviewer` を使う場合は、まず `~/.gemini/config/plugins/multi-agent-kit/skills/multi-agent-opinion/references/reviewers/visual-verification-reviewer.md` を `read_file` で読み込み、`define_subagent`（`Name: "visual-verification-reviewer"`, `EnableWriteTools: false`）で定義した上で以下の `invoke_subagent` を実行してください（最終判定兼務時は常駐の `carbon-verifier` を直接 `invoke_subagent` 可能）。
 
 ```json
 {

@@ -9,10 +9,8 @@ inheritMcp: false
 mainAgent: false
 subagent: true
 tools:
-  - view_file
-  - grep_search
-  - list_dir
-  - write_to_file
+  - read_file
+  - write_file
   - run_command
   - manage_task
   - send_message

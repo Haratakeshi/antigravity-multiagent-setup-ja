@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
 /**
- * Antigravity Smart Process Review Gate (Stop Hook — v1.5.2)
+ * Antigravity Smart Process Review Gate (Stop Hook — v2.0)
  *
  * Enforces §3.5 Smart Exit Gate without sacrificing Tier 0 speed:
  * 1. Instant allow (<5ms) on non-stop events, `fullyIdle === false`, `AGY_SKIP_PROCESS_REVIEW_GATE=1`,
@@ -24,7 +24,19 @@
  */
 
 import { execFileSync } from 'child_process';
-import { readFileSync, writeFileSync, mkdirSync, existsSync, realpathSync, readdirSync, lstatSync } from 'fs';
+import {
+  readFileSync,
+  writeFileSync,
+  mkdirSync,
+  existsSync,
+  realpathSync,
+  readdirSync,
+  lstatSync,
+  openSync,
+  readSync,
+  closeSync,
+  statSync,
+} from 'fs';
 import { homedir, tmpdir } from 'os';
 import { basename, dirname, join, relative, resolve, sep, isAbsolute } from 'path';
 
@@ -85,6 +97,10 @@ const AUDIT_SUBAGENTS = new Set([
   'visual-verification-reviewer',
   'web-production-readiness-reviewer',
   'stripe-billing-readiness-reviewer',
+  // Optional domain-extension auditors (recognized when installed as custom plugins)
+  'game-economy-loop-auditor',
+  'player-journey-retention-auditor',
+  'game-culture-critic',
 ]);
 
 const SWARM_AUDIT_NAME_RE =
@@ -92,7 +108,55 @@ const SWARM_AUDIT_NAME_RE =
 const SWARM_NON_AUDIT_NAME_RE =
   /(?:^|[-_])(advisor|monitor|narrator|author|implementer|editor|writer|fixer|coder|builder|developer)(?:[-_0-9]|$)/i;
 
-const ESCALATION_MARKERS = ['pending_human_review', 'status: unverified'];
+const MAX_FULL_HYDRATION_FALLBACK_BYTES = 4 * 1024 * 1024;
+const FULL_SCAN_CHUNK_BYTES = 65536;
+
+// Structured Human Gate marker regex (shared contract with stop_selfreview.py):
+// (a) Standalone line (with optional list bullet, bold, HTML comment, trailing `— desc` or `(desc)`)
+// (b) Explicit status label line (`status:` / `状態:` / `ステータス:`)
+// (c) Line-end bracketed marker (`(pending_human_review)` / `[pending_human_review]`)
+const HUMAN_GATE_MARKER_RE =
+  /^\s*(?:[-*・]\s*)?(?:<!--\s*)?(?:\*\*)?`?(?:pending_human_review|waiting_human)`?(?:\*\*)?(?:\s*-->)?(?:\s*[—–\-:：]\s*[^\n]+|\s*[（(\[][^\n）)\]]*[）)\]])?\s*$|^\s*(?:[-*・]\s*)?(?:\*\*)?(?:status|状態|ステータス)(?:\*\*)?\s*[:：]\s*(?:\*\*)?`?(?:pending_human_review|waiting_human)`?(?:\*\*)?(?:\s*[—–\-:：]\s*[^\n]+|\s*[（(\[][^\n）)\]]*[）)\]])?\s*$|[（(\[]`?(?:pending_human_review|waiting_human)`?[）)\]](?:\s*[。\.])?\s*$/im;
+const HOLD_ANSWER_RE = /(?:保留|実行しない|キャンセル|スキップ|中止)/;
+
+const CHILD_MUTATING_CMD_TOKENS_RE =
+  /(?:^|[;&|()\s])(?:git\s+(?:-\S+(?:\s+\S+)?\s+)*(?:commit|apply|checkout|restore|reset|clean|rm|mv|merge|rebase|cherry-pick|revert|stash|am)\b|patch\b|sed\s+-[^\s]*i|perl\s+-[^\s]*i|tee\b|mv\b|cp\b|rm\b|install\b|touch\b|truncate\b|dd\b|rsync\b|tar\b|python\S*\s+(?:-\S+\s+)*-c\b|node\s+(?:-\S+\s+)*-e\b|ruby\s+(?:-\S+\s+)*-e\b|(?:npm|pnpm|yarn|uv)\s+(?:install|add|remove|uninstall|update|upgrade|sync|init)\b)/i;
+
+function isChildMutatingCommand(cmd) {
+  if (!cmd || typeof cmd !== 'string') return false;
+  if (CHILD_MUTATING_CMD_TOKENS_RE.test(cmd)) return true;
+  // Strip single/double quoted literals, arrow operators, and safe fd/null redirections before checking `>`
+  let unquoted = cmd.replace(/'[^']*'/g, ' ').replace(/"(?:\\.|[^"\\])*"/g, ' ');
+  unquoted = unquoted
+    .replace(/=>|->/g, ' ')
+    .replace(/(?:[0-9]&?|&)?>\s*\/dev\/null\b/g, ' ')
+    .replace(/[0-9]?>&[0-9-]+/g, ' ');
+  return />/.test(unquoted);
+}
+
+const SUBAGENT_ENVELOPE_ID_RE =
+  /Created the following subagent:\s*\{[\s\S]*?"conversationId"\s*:\s*"([0-9a-fA-F-]{8,})"/;
+const SUBAGENT_PURE_JSON_ID_RE =
+  /^\s*\{\s*"conversationId"\s*:\s*"([0-9a-fA-F-]{8,})"\s*\}\s*$/;
+
+function extractAnchoredSubagentId(content) {
+  if (typeof content !== 'string' || !content) return '';
+  const mEnv = SUBAGENT_ENVELOPE_ID_RE.exec(content);
+  if (mEnv) return mEnv[1];
+  const mPure = SUBAGENT_PURE_JSON_ID_RE.exec(content);
+  if (mPure) return mPure[1];
+  return '';
+}
+
+function isGenuineHumanEscalation(content) {
+  if (!content || typeof content !== 'string') return false;
+  const cleaned = content.replace(/```[\s\S]*?```/g, '');
+  const cleanedNoInline = cleaned.replace(/`[^`\n]*`/g, '');
+  if (cleanedNoInline.includes('GOAL_COMPLETE')) return false;
+  if (HUMAN_GATE_MARKER_RE.test(cleaned)) return true;
+  if (cleaned.includes('status: unverified')) return true;
+  return false;
+}
 
 const PATH_ARG_KEYS = [
   'Path',
@@ -141,7 +205,6 @@ const SKIP_WALK_DIRS = new Set([
   'vendor',
 ]);
 
-const SUBAGENT_ID_RE = /"conversationId"\s*:\s*"([0-9a-fA-F-]{8,})"/;
 const PROMPT_PATH_RE = /(?:~(?=\/)|\/[^\s"'`<>|*?():;,[\]{}\\/]+)(?:\/[^\s"'`<>|*?():;,[\]{}\\/]+)+/gu;
 const GIT_COMMIT_CMD_RE = /(?:^|[;&|()\s])git(?:\s+-\S+(?:\s+\S+)?)*\s+commit\b/;
 const CLI_FALLBACK_UNAVAILABLE_RE = /\[FALLBACK_TO_NATIVE_SUBAGENT\]|status:\s*external_review_unavailable/;
@@ -533,71 +596,44 @@ function checkCooldown(rawCid, kind, lastUserIdx) {
 function collectSubagentIds(steps) {
   const auditIds = new Set();
   const mutationIds = new Set();
+  const selfIds = new Set();
 
   for (let s = 0; s < steps.length; s++) {
     const st = steps[s];
     if (!Array.isArray(st.tool_calls) || st.tool_calls.length === 0) continue;
 
     const subagentCalls = [];
-    for (const tc of st.tool_calls) {
+    for (let callIdx = 0; callIdx < st.tool_calls.length; callIdx++) {
+      const tc = st.tool_calls[callIdx];
       if (!tc || typeof tc !== 'object') continue;
       const nm = String(tc.name || tc.toolName || '');
       if (nm !== 'invoke_subagent') continue;
       const args = tc.args && typeof tc.args === 'object' ? tc.args : {};
       subagentCalls.push({
+        callIdx,
         callId: String(tc.id || tc.toolCallId || tc.tool_call_id || ''),
         subType: unwrapArg(args.TypeName),
       });
     }
     if (subagentCalls.length === 0) continue;
 
-    const subagentResults = [];
-    for (let k = s + 1; k < steps.length; k++) {
-      const nxt = steps[k];
-      if (!nxt || nxt.type === 'PLANNER_RESPONSE' || nxt.type === 'USER_INPUT') break;
-      if (nxt.type === 'GENERIC' && typeof nxt.content === 'string') {
-        const m = SUBAGENT_ID_RE.exec(nxt.content);
-        if (m) {
-          subagentResults.push({
-            callId: String(nxt.tool_call_id || nxt.toolCallId || nxt.id || ''),
-            convId: m[1],
-            used: false,
-          });
-        }
-      }
-    }
-
-    let seqIdx = 0;
+    const idMap = resolveInvokeSubagentIdsForStep(steps, s);
     for (const call of subagentCalls) {
-      let matchedId = '';
-      if (call.callId) {
-        const byId = subagentResults.find((r) => !r.used && r.callId && r.callId === call.callId);
-        if (byId) {
-          byId.used = true;
-          matchedId = byId.convId;
-        }
-      }
-      if (!matchedId) {
-        while (seqIdx < subagentResults.length && subagentResults[seqIdx].used) {
-          seqIdx++;
-        }
-        if (seqIdx < subagentResults.length) {
-          subagentResults[seqIdx].used = true;
-          matchedId = subagentResults[seqIdx].convId;
-          seqIdx++;
-        }
-      }
+      const matchedId = idMap.get(call.callIdx) || '';
       if (!matchedId) continue;
 
       if (AUDIT_SUBAGENTS.has(call.subType)) {
         auditIds.add(matchedId);
       } else if (DELEGATED_MUTATION_SUBAGENTS.has(call.subType)) {
         mutationIds.add(matchedId);
+        if (call.subType === 'self') {
+          selfIds.add(matchedId);
+        }
       }
     }
   }
 
-  return { auditIds, mutationIds };
+  return { auditIds, mutationIds, selfIds };
 }
 
 function isCliAuditInvocation(cmd) {
@@ -716,19 +752,117 @@ function stepDispatchesAudit(turnSteps, stepIdx, auditIds) {
   return false;
 }
 
+function readFullStepsReverse(fullPath, neededMap) {
+  const found = new Map();
+  if (!neededMap || neededMap.size === 0 || !existsSync(fullPath)) return found;
+  let fd = -1;
+  try {
+    const fileSize = statSync(fullPath).size;
+    if (fileSize <= 0) return found;
+    fd = openSync(fullPath, 'r');
+    let pos = fileSize;
+    let tailBuf = Buffer.alloc(0);
+
+    const inspectLineBuf = (lineBuf) => {
+      const s = lineBuf.toString('utf-8').trim();
+      if (!s) return;
+      try {
+        const obj = JSON.parse(s);
+        if (!obj || typeof obj !== 'object') return;
+        const idx = obj.step_index;
+        if (Number.isInteger(idx) && neededMap.has(idx)) {
+          const expectedType = neededMap.get(idx);
+          if (!expectedType || obj.type === expectedType) {
+            found.set(idx, obj);
+          }
+        }
+      } catch {} // fallback:ok
+    };
+
+    while (pos > 0 && found.size < neededMap.size) {
+      const readLen = Math.min(FULL_SCAN_CHUNK_BYTES, pos);
+      pos -= readLen;
+      const chunk = Buffer.allocUnsafe(readLen);
+      const bytesRead = readSync(fd, chunk, 0, readLen, pos);
+      const slice = bytesRead === readLen ? chunk : chunk.subarray(0, bytesRead);
+      const combined = tailBuf.length > 0 ? Buffer.concat([slice, tailBuf]) : slice;
+
+      // Split complete lines from the end backwards on raw 0x0a bytes (UTF-8 multi-byte safe)
+      let end = combined.length;
+      for (let i = combined.length - 1; i >= 0; i--) {
+        if (combined[i] === 0x0a) {
+          if (end > i + 1) {
+            inspectLineBuf(combined.subarray(i + 1, end));
+            if (found.size >= neededMap.size) break;
+          }
+          end = i;
+        }
+      }
+      tailBuf = combined.subarray(0, end);
+    }
+
+    if (tailBuf.length > 0 && found.size < neededMap.size) {
+      inspectLineBuf(tailBuf);
+    }
+  } catch {
+    return found;
+  } finally {
+    if (fd >= 0) {
+      try {
+        closeSync(fd);
+      } catch {} // fallback:ok
+    }
+  }
+  return found;
+}
+
 function hydrateTruncatedTurnSteps(transcriptPath, turnSteps, turnStartLineIdx) {
-  const needsHydration = turnSteps.some(
-    (st) =>
+  const neededByIdx = new Map();
+  let hasIndexlessTruncated = false;
+
+  for (const st of turnSteps) {
+    if (
       st &&
       Array.isArray(st.truncated_fields) &&
-      (st.truncated_fields.includes('content') || st.truncated_fields.includes('tool_calls')),
-  );
-  if (!needsHydration) return turnSteps;
+      (st.truncated_fields.includes('content') || st.truncated_fields.includes('tool_calls'))
+    ) {
+      if (Number.isInteger(st.step_index)) {
+        neededByIdx.set(st.step_index, st.type || '');
+      } else {
+        hasIndexlessTruncated = true;
+      }
+    }
+  }
+  if (neededByIdx.size === 0 && !hasIndexlessTruncated) return turnSteps;
 
   const fullPath = join(dirname(transcriptPath), 'transcript_full.jsonl');
   if (!existsSync(fullPath)) return turnSteps;
 
   try {
+    if (!hasIndexlessTruncated) {
+      const byStepIdx = readFullStepsReverse(fullPath, neededByIdx);
+      return turnSteps.map((st) => {
+        if (!st || !Array.isArray(st.truncated_fields) || st.truncated_fields.length === 0) return st;
+        if (Number.isInteger(st.step_index) && byStepIdx.has(st.step_index)) {
+          return byStepIdx.get(st.step_index);
+        }
+        return st;
+      });
+    }
+
+    // Legacy synthetic fixture fallback (truncated steps lacking step_index): cap full-file read to 4MB
+    const fileSize = statSync(fullPath).size;
+    if (fileSize > MAX_FULL_HYDRATION_FALLBACK_BYTES) {
+      const byStepIdx = readFullStepsReverse(fullPath, neededByIdx);
+      return turnSteps.map((st) => {
+        if (!st || !Array.isArray(st.truncated_fields) || st.truncated_fields.length === 0) return st;
+        if (Number.isInteger(st.step_index) && byStepIdx.has(st.step_index)) {
+          return byStepIdx.get(st.step_index);
+        }
+        return st;
+      });
+    }
+
     const fullLines = readFileSync(fullPath, 'utf-8').split('\n');
     const byStepIdx = new Map();
     const parsedFull = [];
@@ -757,6 +891,170 @@ function hydrateTruncatedTurnSteps(transcriptPath, turnSteps, turnStartLineIdx) 
   } catch {
     return turnSteps;
   }
+}
+
+function childSubagentMutatedCode(parentTranscriptPath, childCid, artPrefixes, wsReal, cache) {
+  if (!childCid) return true; // fail-closed
+  if (cache.has(childCid)) return cache.get(childCid);
+
+  const setAndReturn = (val) => {
+    cache.set(childCid, val);
+    return val;
+  };
+
+  try {
+    // <brain>/<parent_cid>/.system_generated/logs/transcript.jsonl -> 4 dirname()s up == <brain>
+    const brainRoot = dirname(dirname(dirname(dirname(parentTranscriptPath))));
+    const childTp = join(brainRoot, childCid, '.system_generated', 'logs', 'transcript.jsonl');
+    if (!existsSync(childTp)) return setAndReturn(true);
+
+    const rawLines = readFileSync(childTp, 'utf-8').split('\n');
+    const childSteps = [];
+    const neededTcs = new Map();
+
+    for (const line of rawLines) {
+      if (!line.trim()) continue;
+      try {
+        const obj = JSON.parse(line);
+        if (!obj || typeof obj !== 'object') continue;
+        childSteps.push(obj);
+        if (Array.isArray(obj.truncated_fields) && obj.truncated_fields.includes('tool_calls')) {
+          if (Number.isInteger(obj.step_index)) {
+            neededTcs.set(obj.step_index, obj.type || 'PLANNER_RESPONSE');
+          } else {
+            return setAndReturn(true); // fail-closed on indexless truncated tool_calls
+          }
+        }
+      } catch {} // fallback:ok
+    }
+
+    let fullMap = new Map();
+    if (neededTcs.size > 0) {
+      const childFullTp = join(dirname(childTp), 'transcript_full.jsonl');
+      fullMap = readFullStepsReverse(childFullTp, neededTcs);
+      for (const k of neededTcs.keys()) {
+        if (!fullMap.has(k)) return setAndReturn(true); // fail-closed
+      }
+    }
+
+    for (const rawSt of childSteps) {
+      const st = Number.isInteger(rawSt.step_index) && fullMap.has(rawSt.step_index) ? fullMap.get(rawSt.step_index) : rawSt;
+      if (!Array.isArray(st.tool_calls)) continue;
+      for (const tc of st.tool_calls) {
+        if (!tc || typeof tc !== 'object') continue;
+        const nm = String(tc.name || tc.toolName || '');
+        const args = tc.args && typeof tc.args === 'object' ? tc.args : {};
+        if (nm === 'run_workflow') return setAndReturn(true);
+        if (nm === 'swarm' && unwrapArg(args.action).toLowerCase() === 'add') {
+          if (!isSwarmAuditInvocation(args)) return setAndReturn(true);
+          continue;
+        }
+        if (nm === 'invoke_subagent') {
+          if (DELEGATED_MUTATION_SUBAGENTS.has(unwrapArg(args.TypeName))) return setAndReturn(true);
+          continue;
+        }
+        if (nm === 'run_command') {
+          const cmd = unwrapArg(args.CommandLine);
+          if (cmd && isChildMutatingCommand(cmd)) return setAndReturn(true);
+          continue;
+        }
+        if (!MUTATION_TOOLS.has(nm)) continue;
+
+        let target = '';
+        for (const k of PATH_ARG_KEYS) {
+          const v = unwrapArg(args[k]);
+          if (v) {
+            target = v;
+            break;
+          }
+        }
+        if (target && artPrefixes.length > 0) {
+          const absT = resolveTargetPath(target, wsReal);
+          if (artPrefixes.some((pfx) => absT.startsWith(pfx))) continue;
+        }
+        return setAndReturn(true);
+      }
+    }
+    return setAndReturn(false);
+  } catch {
+    return setAndReturn(true); // fail-closed
+  }
+}
+
+function resolveInvokeSubagentIdsForStep(turnSteps, stepIdx) {
+  const st = turnSteps[stepIdx];
+  const out = new Map(); // callIdx -> convId
+  if (!st || !Array.isArray(st.tool_calls) || st.tool_calls.length === 0) return out;
+
+  const calls = [];
+  for (let callIdx = 0; callIdx < st.tool_calls.length; callIdx++) {
+    const tc = st.tool_calls[callIdx];
+    if (!tc || typeof tc !== 'object') continue;
+    if (String(tc.name || tc.toolName || '') !== 'invoke_subagent') continue;
+    calls.push({
+      callIdx,
+      callId: String(tc.id || tc.toolCallId || tc.tool_call_id || ''),
+    });
+  }
+  if (calls.length === 0) return out;
+
+  const allGenerics = [];
+  for (let k = stepIdx + 1; k < turnSteps.length; k++) {
+    const nxt = turnSteps[k];
+    if (!nxt || nxt.type === 'PLANNER_RESPONSE' || nxt.type === 'USER_INPUT') break;
+    if (nxt.type === 'GENERIC') {
+      allGenerics.push(nxt);
+    }
+  }
+  if (allGenerics.length === 0) return out;
+
+  // 1. Exact callId matching when both tool_calls and GENERIC results carry IDs
+  const usedGenIdx = new Set();
+  for (const call of calls) {
+    if (!call.callId) continue;
+    for (let gi = 0; gi < allGenerics.length; gi++) {
+      if (usedGenIdx.has(gi)) continue;
+      const g = allGenerics[gi];
+      const gId = String(g.tool_call_id || g.toolCallId || g.id || '');
+      if (gId && gId === call.callId) {
+        usedGenIdx.add(gi);
+        const cid = extractAnchoredSubagentId(g.content);
+        if (cid) out.set(call.callIdx, cid);
+        break;
+      }
+    }
+  }
+
+  const remainingCalls = calls.filter((c) => !out.has(c.callIdx) && !c.callId);
+  if (remainingCalls.length === 0) return out;
+
+  // 2. Positional alignment (Antigravity omits tool_call_id, so generics[callIdx] maps 1:1 to tool_calls[callIdx])
+  if (allGenerics.length === st.tool_calls.length) {
+    for (const call of remainingCalls) {
+      const g = allGenerics[call.callIdx];
+      if (!g || g.status === 'ERROR' || g.status === 'INVALID' || g.error) continue;
+      const cid = extractAnchoredSubagentId(g.content);
+      if (cid) out.set(call.callIdx, cid);
+    }
+    return out;
+  }
+
+  // 3. Anchored fallback ONLY when matched subagent-creation GENERIC count == remaining invoke_subagent count
+  //    (fail-closed on mismatch so a failed invoke_subagent can NEVER steal a sibling subagent's CID)
+  const anchoredResults = [];
+  for (let gi = 0; gi < allGenerics.length; gi++) {
+    if (usedGenIdx.has(gi)) continue;
+    const g = allGenerics[gi];
+    if (g.status === 'ERROR' || g.status === 'INVALID' || g.error) continue;
+    const cid = extractAnchoredSubagentId(g.content);
+    if (cid) anchoredResults.push(cid);
+  }
+  if (anchoredResults.length === remainingCalls.length) {
+    for (let i = 0; i < remainingCalls.length; i++) {
+      out.set(remainingCalls[i].callIdx, anchoredResults[i]);
+    }
+  }
+  return out;
 }
 
 function extractPromptCandidatePaths(text, wsReal, artPrefixes) {
@@ -836,19 +1134,62 @@ function inspectTranscript(transcriptPath, artifactDir, wsReal) {
     }
 
     const turnStartSec = parseIsoEpochSec(steps[lastUserIdx]?.created_at);
-    const { auditIds, mutationIds } = collectSubagentIds(steps);
+    const { auditIds, mutationIds, selfIds } = collectSubagentIds(steps);
     const turnSteps = hydrateTruncatedTurnSteps(transcriptPath, steps.slice(lastUserIdx + 1), lastUserIdx + 1);
     const artPrefixes = buildArtifactPrefixes(artifactDir);
     const tempPrefixes = buildTempPrefixes();
+    const childSelfCache = new Map();
 
     let humanEscalated = false;
     for (let i = turnSteps.length - 1; i >= 0; i--) {
       const st = turnSteps[i];
       if (st && st.type === 'PLANNER_RESPONSE' && typeof st.content === 'string' && st.content.trim()) {
-        if (ESCALATION_MARKERS.some((m) => st.content.includes(m))) {
+        if (isGenuineHumanEscalation(st.content)) {
           humanEscalated = true;
         }
         break;
+      }
+    }
+    if (!humanEscalated) {
+      // Recognize an explicit user hold/cancel answer on an in-turn ask_question,
+      // UNLESS non-artifact code/file mutations occur in a subsequent step after that answer.
+      let sawAskInStep = false;
+      let holdAfterLastMutation = false;
+      for (let i = 0; i < turnSteps.length; i++) {
+        const st = turnSteps[i];
+        if (st && st.type === 'PLANNER_RESPONSE' && Array.isArray(st.tool_calls)) {
+          const stepHasMutation = st.tool_calls.some((tc) => {
+            if (!isMutationOrCommitToolCall(tc, mutationIds)) return false;
+            const nm = String(tc?.name || tc?.toolName || '');
+            if (!MUTATION_TOOLS.has(nm)) return true;
+            const args = tc?.args && typeof tc.args === 'object' ? tc.args : {};
+            let target = '';
+            for (const k of PATH_ARG_KEYS) {
+              const v = unwrapArg(args[k]);
+              if (v) {
+                target = v;
+                break;
+              }
+            }
+            if (target && artPrefixes.length > 0) {
+              const absT = resolveTargetPath(target, wsReal);
+              if (artPrefixes.some((pfx) => absT.startsWith(pfx))) return false;
+            }
+            return true;
+          });
+          if (stepHasMutation) {
+            holdAfterLastMutation = false;
+          }
+          sawAskInStep = st.tool_calls.some((tc) => String(tc?.name || tc?.toolName || '') === 'ask_question');
+        } else if (sawAskInStep && st && st.type === 'GENERIC') {
+          const genText = String(st.content || '');
+          if (genText.includes('A1:') && HOLD_ANSWER_RE.test(genText)) {
+            holdAfterLastMutation = true;
+          }
+        }
+      }
+      if (holdAfterLastMutation) {
+        humanEscalated = true;
       }
     }
 
@@ -862,18 +1203,37 @@ function inspectTranscript(transcriptPath, artifactDir, wsReal) {
     const afterAuditSec =
       lastAuditStepIdx >= 0 ? parseIsoEpochSec(turnSteps[lastAuditStepIdx]?.created_at) || turnStartSec : turnStartSec;
 
-    const unreviewedSteps = [];
+    const unreviewedEntries = [];
     if (lastAuditStepIdx >= 0) {
       // Preserve any concurrent mutation tool_calls dispatched in the SAME step as the audit call
       const auditStep = turnSteps[lastAuditStepIdx];
       if (auditStep && Array.isArray(auditStep.tool_calls)) {
-        const concurrentMutations = auditStep.tool_calls.filter((tc) => isMutationOrCommitToolCall(tc, mutationIds));
-        if (concurrentMutations.length > 0) {
-          unreviewedSteps.push({ ...auditStep, tool_calls: concurrentMutations });
+        const invokeIdMap = resolveInvokeSubagentIdsForStep(turnSteps, lastAuditStepIdx);
+        const concurrentPairs = [];
+        for (let callIdx = 0; callIdx < auditStep.tool_calls.length; callIdx++) {
+          const tc = auditStep.tool_calls[callIdx];
+          if (isMutationOrCommitToolCall(tc, mutationIds)) {
+            concurrentPairs.push({ tc, origCallIdx: callIdx });
+          }
+        }
+        if (concurrentPairs.length > 0) {
+          unreviewedEntries.push({
+            st: auditStep,
+            pairs: concurrentPairs,
+            invokeIdMap,
+          });
         }
       }
     }
-    unreviewedSteps.push(...turnSteps.slice(lastAuditStepIdx + 1));
+    for (let i = lastAuditStepIdx + 1; i < turnSteps.length; i++) {
+      const st = turnSteps[i];
+      if (!st || !Array.isArray(st.tool_calls)) continue;
+      unreviewedEntries.push({
+        st,
+        pairs: st.tool_calls.map((tc, callIdx) => ({ tc, origCallIdx: callIdx })),
+        invokeIdMap: resolveInvokeSubagentIdsForStep(turnSteps, i),
+      });
+    }
 
     let delegatedMutation = false;
     let unreviewedRanGitCommit = false;
@@ -922,11 +1282,10 @@ function inspectTranscript(transcriptPath, artifactDir, wsReal) {
       directFiles.set(absT, prev);
     };
 
-    for (const st of unreviewedSteps) {
-      if (!st || !Array.isArray(st.tool_calls)) continue;
+    for (const { st, pairs, invokeIdMap } of unreviewedEntries) {
       const stepTruncated = Array.isArray(st.truncated_fields) && st.truncated_fields.includes('tool_calls');
 
-      for (const tc of st.tool_calls) {
+      for (const { tc, origCallIdx } of pairs) {
         if (!tc || typeof tc !== 'object') continue;
         const nm = String(tc.name || tc.toolName || '');
         const args = tc.args && typeof tc.args === 'object' ? tc.args : {};
@@ -941,11 +1300,19 @@ function inspectTranscript(transcriptPath, artifactDir, wsReal) {
 
         if (nm === 'invoke_subagent') {
           const subType = unwrapArg(args.TypeName);
-          if (DELEGATED_MUTATION_SUBAGENTS.has(subType)) {
+          if (subType === 'flash-implementer') {
             delegatedMutation = true;
             delegatedPaths.push(
               ...extractPromptCandidatePaths(unwrapCodeArg(String(args.Prompt ?? '')), wsReal, artPrefixes),
             );
+          } else if (subType === 'self') {
+            const childCid = invokeIdMap.get(origCallIdx) || '';
+            if (childSubagentMutatedCode(transcriptPath, childCid, artPrefixes, wsReal, childSelfCache)) {
+              delegatedMutation = true;
+              delegatedPaths.push(
+                ...extractPromptCandidatePaths(unwrapCodeArg(String(args.Prompt ?? '')), wsReal, artPrefixes),
+              );
+            }
           }
           continue;
         }
@@ -953,10 +1320,15 @@ function inspectTranscript(transcriptPath, artifactDir, wsReal) {
         if (nm === 'send_message') {
           const rec = unwrapArg(args.Recipient);
           if (mutationIds.has(rec)) {
-            delegatedMutation = true;
-            delegatedPaths.push(
-              ...extractPromptCandidatePaths(unwrapCodeArg(String(args.Message ?? '')), wsReal, artPrefixes),
-            );
+            const shouldFlag = selfIds.has(rec)
+              ? childSubagentMutatedCode(transcriptPath, rec, artPrefixes, wsReal, childSelfCache)
+              : true;
+            if (shouldFlag) {
+              delegatedMutation = true;
+              delegatedPaths.push(
+                ...extractPromptCandidatePaths(unwrapCodeArg(String(args.Message ?? '')), wsReal, artPrefixes),
+              );
+            }
           }
           continue;
         }

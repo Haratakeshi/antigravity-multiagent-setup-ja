@@ -26,6 +26,7 @@ description: Lightweight 3-subagent second opinion audit.
   - **correctness-reviewer** / `domain-logic-reviewer` (常時): 仕様適合・ロジック・境界値・エッジケース。
   - **security-reviewer** / `security-vulnerability-reviewer` (差分が認証・認可・入力処理・秘密情報・外部通信に触れる場合のみ)。
   - **qa-reviewer** / `test-integrity-reviewer` (差分にテストコードの変更を含む場合のみ): テストの偽陽性/偽陰性、期待値ハードコーディング、skip/only、カバレッジの穴。
+- **社外提出物・対外文面・OSS公開前の漏洩クロスチェック (`GEMINI.md §2.4`)**: 対象物と「提出先・想定読者」のみを渡すクリーンルーム入力で `second-opinion-lite` 1体を起動し、無関係プロジェクト/コードネーム/個人名/ローカルパス/社内URL/非公開KPI/AIツール名混入を検査する（Tier 0 省略対象外）。
 - 上記に該当しない場合は `second-opinion-lite` 1体のみでよい。
 
 ### 3. サブエージェントへの指示テンプレート

@@ -2,38 +2,38 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![PRs: Not Accepted (Fork Friendly)](https://img.shields.io/badge/PRs-Not%20Accepted%20(Fork%20Friendly)-orange.svg)](./CONTRIBUTING.md)
-[![Antigravity: v2.33+ Ready](https://img.shields.io/badge/Google%20Antigravity-Gemini%204%20Neon%20%2F%20Carbon%20v1.8-4285F4.svg)](#-v18-アップデート-非ブロッキング-human-gate--gemini-decision-1-承認自動通過--ワークスペース内-rm-許容)
+[![Antigravity: v2.33+ Ready](https://img.shields.io/badge/Google%20Antigravity-v2.0%20Lightweight%20Core-4285F4.svg)](#-v20-メジャーアップデート-常駐ルール75圧縮--人間参加型ガバナンス--実運用リファレンス事例)
 
-Google **Antigravity** 上で、**推論の自己監視（Internal-First PAC・前提検証・確信度校正）**、**機械的ガードレール（ワークスペース対応・非ブロッキング Human Gate × Gemini Decision 1・スマート Hooks & Zero-Tax Anti-Hang）**、**リスク比例 Tier 0〜3 複眼セカンドオピニオン（2レーン・3-Strike PDCA）**、**9ステップの段階的要件定義（Grill-Me / Grilling）**、および **Gemini 4 Neon / Carbon / Hydrogen / 最新内蔵 Claude Opus (High) のモデル適応オーケストレーション** を即座に再現するための個人運用セットアップ集です。
+Google **Antigravity** 上で、**公式ベストプラクティス準拠の軽量常駐設計（常駐ルール `約 16KB`（20KB 予算内）＋ 条件発火 `trigger: model_decision` ＋ 専門レビュアー20体オンデマンド化）**、**推論の自己監視（Internal-First PAC・前提検証・確信度校正・軽量規律 §0.8）**、**機械的ガードレール（ワークスペース/`.worktrees` 対応 `rm`・非ブロッキング Human Gate × Phase-1.5 事前承認台帳 × Stage A `ask_question` 橋渡し × `ask-question-guard` × `SessionStart` Split-Brain 検知）**、**3ティア適応型要件定義（`grill-me` Lite 4-step 既定）**、および **Dual High Advisor（最新内蔵 Claude Opus High × Gemini 4 Carbon High）とモデル適応オーケストレーション** を即座に再現するための汎用セットアップ集 ＆ 実運用リファレンスです。
 
 > [!NOTE]
 > **📖 オープン公開ポリシー（閲覧・利用・Fork 自由 / PR 受付なし）**
-> 本リポジトリは [@Haratakeshi](https://github.com/Haratakeshi) 個人の日常開発環境をオープンに共有するリファレンスです。MIT ライセンスのもとで**複製・導入・Fork・改変は完全に自由**ですが、個人の運用スタイルと密結合しているため **Pull Request や Issue は受け付けておりません**（[CONTRIBUTING.md](./CONTRIBUTING.md) 参照）。ぜひご自身のアカウントへ Fork してカスタマイズしてください！
+> 本リポジトリは [@Haratakeshi](https://github.com/Haratakeshi) 個人の日常開発環境を棚卸しし、**「他の環境へそのまま導入できる汎用コア（コード配布）」** と **「実運用の応用エコシステム（設計リファレンス事例）」** に整理して共有するものです。MIT ライセンスのもとで**複製・導入・Fork・改変は完全に自由**ですが、個人運用と密結合しているため **Pull Request や Issue は受け付けておりません**（[CONTRIBUTING.md](./CONTRIBUTING.md) 参照）。ぜひご自身のアカウントへ Fork してカスタマイズしてください！
 
 ---
 
-## 🆕 v1.8 アップデート: 非ブロッキング Human Gate × Gemini Decision 1 承認自動通過 ＆ ワークスペース内 `rm` 許容
+## 🆕 v2.0 メジャーアップデート: 常駐ルール75%圧縮 × 人間参加型ガバナンス × 実運用リファレンス事例
 
-「プロジェクト内の安全な `rm` なのに毎回確認ダイアログで止まる」「Human Gate で保留したコマンドをチャットで承認して再実行を頼んでも `PreToolUse` フックが文脈を知らないため再び拒否される」という 2 つの詰まりを解消しました：
+公開初期（v1.x）から大量の運用改善を経て、Antigravity の使い方と設計そのものが大きく進化しました。v2.0 では「ルールやエージェントを増やすほどシステムプロンプト予算（`defaultRulesBudget`）を圧迫して性能と速度が落ちる」という実測課題を踏まえ、**「立ち回りは軽量に、契約は厳密に（`GEMINI.md §0.8`）」** へ抜本再設計しました：
 
-1. **ワークスペース内 `rm` / `.worktrees` 安全ファイル削除の自動許可（`allow`）**:
-   - `_workspace_guard.py` により、`/tmp`・`$TMPDIR`・`scratch` に加えて **アクティブなワークスペース（`workspacePaths`）配下の安全対象**（さらに `.worktrees/<branch>/<通常ファイル>` 配下の一時画像・中間ファイル削除や worktree 内 `cd`）をグローバル設定のまま自動許可。
-   - ワークスペース外・私的領域・`.git`・`.env`・鍵ファイル・ネスト `.git` を含む親フォルダ削除・`.worktrees` / `.worktrees/<branch>` ルートおよび直下保護グロブ（`.worktrees/<branch>/*`）は引き続き厳格にブロックします。
-2. **非ブロッキング遅延 Human Gate（`[DEFER_HUMAN_GATE]`）**:
-   - ワークスペース外削除・`git branch -D`・`git reset --hard` 等は UI の確認待ち（`force_ask`）で作業を中断せず、`[DEFER_HUMAN_GATE]` 付きの非ブロッキング `deny` でその場のみスキップ。残りのゴール作業を完遂したうえで、最終報告の「Human Gate（手動確認・実行依頼）」セクション（`pending_human_review`）へ一括提示します。
-3. **`Gemini Decision 1` (`gemini-decision-1`) による第2フェーズ承認自動検証**:
-   - 前ターンに `pending_human_review` が提示され、ユーザーが次ターン（`USER_EXPLICIT`）で実行を明示承認・依頼したときだけ遅延インポートで起動（平時の通常コマンド・Hard `DENY`・サブエージェントは遅延・API コストとも **0**）。
-   - `user_explicitly_approved` / `candidate_matches_approved_scope` / `no_obfuscation_or_hidden_escalation` / `targets_non_catastrophic` の **4問 `noul` を並列 1 リクエスト・出力トークン 0（約 300〜500 ms）** で評価し、全問高確信時のみ自動 `allow`（部分承認の絞り込みにも対応し、拒否・質問・スコープ拡大・プロンプトインジェクションはハード `deny`）。
-   - `GEMINI_API_KEY` 未設定時・曖昧スコア・障害時は Phase 2 のみ `force_ask` フォールバック（完全 `deny` 切替可）。Hard `DENY`（`curl | sh`, `npm`/`pip install`, `--no-verify`, `crontab`）および壊滅的レッドライン（`/`, `~`, システム領域, `~/.ssh`, `dd of=/dev/*`, `mkfs*`, `diskutil erase*/apfs delete*` 等）は Decision 1 へ渡さず常に `deny`（`install.py --check` / `docs/CUSTOMIZATION_GUIDE.md` 参照）。
-
-<details>
-<summary>📌 v1.7 / v1.6 の主な搭載機能（継続搭載）</summary>
-
-1. **計画時点の横断設計アドバイザー（`planning-advisor` — v1.7）**: `Orchestrator (Neon)` 等が実装へ踏み切る前に Single Opus High / Single Carbon High / Dual High 並列から短尺戦略助言を取得（`process-review-gate.mjs` 非バイパス）。
-2. **2レーンハイブリッド複眼監査（`multi-agent-opinion` ＋ `process-review-gate.mjs` v1.5.2）**: 日常 Tier 1/軽量 Tier 2 は高速 `invoke_subagent`（Lane 1）、節目・異種ベンダー監査は `swarm(action="models")` の動的解決パネル（Lane 2）を使用。
-3. **`ask-opus` 動的モデル追従 ＆ Zero-Tax 3層 Anti-Hang / ToS 完全準拠ガード**: 日常運用は Antigravity 内蔵モデル完結、`ask-fable` は Human 明示＋商用 `ANTHROPIC_API_KEY`＋`--bare` 限定。
-
-</details>
+1. **常駐ルール 75% 圧縮 ＆ オンデマンド化（`defaultRulesBudget` 超過・`GEMINI.md` 自動追放の根治）**:
+   - 常駐ルールを **`GEMINI.md`（§0〜§2）・`agy-harness/rules/AGENTS.md`（§4〜§11）・`claude-orchestrator-kit/rules/AGENTS.md`** の3本・**合計 約 16KB** へ圧縮（`verify.py` で `< 20KB` 予算を機械監視）。
+   - ドメイン特化ルール（`multi-agent-kit/rules/audit-independence.md`, `multi-axis-investigation-kit/rules/multi-axis-investigation.md`）を YAML frontmatter **`trigger: model_decision`** による条件発火へ移行。
+   - `multi-agent-kit` の専門レビュアー20体を `agents/` 常駐から **`skills/multi-agent-opinion/references/reviewers/*.md`** へ移管し、常駐コア4体＋必要時のみ `define_subagent` で動的ロードする構成へ刷新。
+   - `agy-harness` の `session-grounding` フックを `PreInvocation` → **`SessionStart`** へ移行し、毎ターンの Python 起動コストを削減しつつ **Split-Brain Multi-Hub 検知** を追加。
+2. **提案型 `ask_question` × `ask-question-guard` × Phase-1.5 プロジェクト事前承認ポリシー**:
+   - 対話メインの Human Gate（`[DEFER_HUMAN_GATE]` 集約含む）は提示と同一ステップで **`ask_question` を1ターン1回** 呼ぶ運用へ統合（Ask しない 5 除外を明文化）。一方、Subagent / Swarm ワーカー / 無人バッチ環境（`AGY_UNATTENDED=1`・`[AGY_UNATTENDED_JOB]`・`AGY_UNATTENDED_PROMPT_PATTERNS`）では新設の **`ask-question-guard`**（`guard_ask_question.py`）が `ask_question` を機械遮断し、`guard_urls.py` も無人時は非ブロッキング `deny` へ切替。
+   - **`trusted_project_policies.json`（Phase-1.5）**: プロジェクト単位で事前承認した定常クリーンアップ等を `gemini-decision-1` で1ターン目から安全判定（SHA-256 固定ルールファイル検証＋ポリシー台帳の自己改変防御＋テンプレート `trusted_project_policies.example.json` 同梱）。
+   - **Stage A 同一ターン `ask_question` 橋渡し**: `ask_question` で承認を選んだ直後の再実行を `force_ask` で滑らかに橋渡し（次ターン文字承認は引き続き Phase-2 `gemini-decision-1` 自動通過）。
+3. **Dual High Advisor 既定・Advisor 相談自走・3ティア適応型 `grill-me`**:
+   - **`planning-advisor`**: 着手前の横断設計助言を **Dual High（最新内蔵 `Claude Opus High` × `Gemini 4 Carbon High` 並列）** 既定へ昇格し、片系 429 / 残 `0%` 時は生存側 1 本へ自動縮退。さらに「Advisor と相談しながら進めて」依頼時に途中 Ask なしで推奨設定＋指摘自律解消（最大2R）→ 実装・検証・出口監査まで完走する **§4 Advisor 相談自走プロトコル** を追加。
+   - **`grill-me` / `grilling`**: 一律9ステップの過剰コストを解消し、変更規模とリスクに応じた **3ティア（Tier S: Lite 4-step 既定 / Tier M: Standard 6-step / Tier L: Deep 9-step）** へ刷新（`grilling` は9行の軽量エイリアスへ統合）。
+4. **対外漏洩クロスチェック（§2.4）・ブラウザ役割分担（§2.3）・Stop ゲート強化**:
+   - **§2.4 社外提出物・対外文面の漏洩クロスチェック**: 客先・協業先・OSS公開前の文面・納品物を Tier 0 除外とし、`second-opinion-lite` クリーンルーム監査を必須化。
+   - **§2.3 ブラウザ使い分け**: 認証不要ローカル UI は内蔵 `browser` サブエージェント、認証必須セッションは外部 `cdp-relay`（独立 OSS）へ分離。
+   - **`stop_selfreview.py` / `process-review-gate.mjs` v2.0**: 64KB 逆順チャンク復元、ネスト `self` サブエージェント変更追跡（監査バイパス防止）、未完意図/`promised_ask_no_tool` 検知、構造化 Human Gate 認識を追加。
+5. **汎用コア（配布物）と実運用リファレンス事例（`docs/REFERENCE_ARCHITECTURE.md`）の明確な分離**:
+   - どの環境にもそのまま導入できる軽量な汎用コアだけを `install.py` で配布し、ドメイン特化プラグイン設計（カルチャー駆動開発・クリーンルームプレイテスト Swarm）、クロスプロジェクト連携（Session Bus・Action Inbox・Sidecar 運用）、認証済み外部ブラウザ（`cdp-relay`）、通知フック設計は **[docs/REFERENCE_ARCHITECTURE.md](./docs/REFERENCE_ARCHITECTURE.md)** に体系化しました。
 
 **既存環境からのアップデート方法**（初回導入時のバックアップベースラインはそのまま安全に保持されます）：
 ```bash
@@ -61,115 +61,112 @@ https://github.com/Haratakeshi/antigravity-multiagent-setup-ja をクローン�
 git clone https://github.com/Haratakeshi/antigravity-multiagent-setup-ja.git
 cd antigravity-multiagent-setup-ja
 
-# 1. 環境診断（OS, Node, pnpm, uv, Claude CLI の有無と代替モード確認）
+# 1. 環境診断（OS, Node, pnpm, uv, Claude CLI, Phase-1.5/2 Human Gate 状態）
 python3 scripts/install.py --check
 
 # 2. ドライラン確認（書き込みなし）
 python3 scripts/install.py --dry-run
 
-# 3. インストール実行（既存の ~/.gemini 設定は ~/.gemini/backups/setup-baseline/ に自動退避され、Node.js があれば Smart process-review-gate も自動導入されます）
+# 3. インストール実行（既存 ~/.gemini は ~/.gemini/backups/setup-baseline/ に自動退避）
 python3 scripts/install.py
 
-# オプション: Claude Code 用 grilling スキルも同時導入する場合（process-review-gate を除外したい場合は --without-process-gate）
+# オプション: Claude Code 用 grilling スキルも同時導入する場合（process-review-gate 除外は --without-process-gate）
 python3 scripts/install.py --with-claude-skills
 ```
 
 - **再起動不要**: `~/.gemini/config/plugins/` への配置により、次のターンから自動でロードされます。
-- **ワンコマンド復元**: 元に戻したいときは `python3 scripts/uninstall.py` で直前のバックアップ状態へ復元できます。
+- **ワンコマンド復元**: 元に戻したいときは `python3 scripts/uninstall.py` で直前のベースラインへ完全復元できます。
 
 ---
 
-## 🧠 この環境の基本理念（なぜこれが効くのか）
+## 🧭 棚卸し全体像：配布する汎用コア vs 実運用リファレンス事例
 
-AI コーディングにおける典型的な失敗（「指示の誤前提を鵜呑みにする」「存在しない API を捏造する」「テストを `.skip` や期待値書き換えでごまかす」「同じバグ修正を3回以上空回りして視野狭窄に陥る」「サブエージェントの生ログや1ファイルずつの逐次読取で時間とコンテキストが溶ける」）を、**プロンプトの心がけだけでなく「構造・並列バッチ規律・機械的ゲート」で防ぐ**設計になっています。
+本リポジトリでは、過剰な常駐負荷や個人依存の混入を防ぐため、以下のように役割を切り分けています：
+
+| レイヤー | 収録場所 | 内容 | 導入対象 |
+|---|---|---|---|
+| **① 汎用コア（配布ペイロード）** | `gemini/`, `tools/`, `scripts/install.py` | `GEMINI.md`（§0〜§2）、4コアプラグイン（`agy-harness`, `multi-agent-kit`, `multi-axis-investigation-kit`, `claude-orchestrator-kit`）、4スキル（`grill-me`, `grilling`, `package-supply-chain`, `antigravity-project-setup`）、`/antigravity-setup` コマンド、`process-review-gate.mjs`、設定テンプレート2種 | 全ユーザー・自分の別マシンへ `install.py` で即導入 |
+| **② 独立公開 OSS 連携** | [Haratakeshi/cdp-relay](https://github.com/Haratakeshi/cdp-relay) 等 | ログイン済み Chrome/Edge 外部ブラウザ操作（Chrome 144+ デッドロック回避） | 認証必須サイトを自動操作したい環境で別途導入 |
+| **③ 応用設計リファレンス事例** | [docs/REFERENCE_ARCHITECTURE.md](./docs/REFERENCE_ARCHITECTURE.md) | 20k ルール予算最適化レシピ、Webhook 通知フック、ドメイン特化プラグイン（カルチャー駆動・クリーンルームプレイテスト Swarm）、クロスプロジェクト連携（Session Bus / Action Inbox / Sidecar 実戦ノウハウ） | 運用を拡張・自作したいときの設計リファレンス |
+| **④ 個人・業務専用（非公開維持）** | 各人のローカル専用プラグイン | 特定クライアント・社名・独自文体・実運用 ID / Webhook / 実ドメインリスト | 公開リポジトリへ絶対に混ぜない |
+
+---
+
+## 🧠 アーキテクチャ概要
 
 ```mermaid
 flowchart TB
-    subgraph L1["1. 推論の自己監視憲法 (~/.gemini/GEMINI.md §0〜§2)"]
-        PAC["Internal-First PAC\n(内部思考で常時照合・高シグナル4地点のみ可視開示)"]
-        PV["着手前の前提検証\n(指示・既存仕様書を仮説として検証)"]
-        SR["完了前セルフレビュー\n(全主張に exit code / file:line 証拠義務)"]
+    subgraph L1["1. 軽量常駐コア (約 16KB / defaultRulesBudget 準拠)"]
+        G["~/.gemini/GEMINI.md (§0〜§2)\nPAC・前提検証・軽量規律§0.8・Human Gate・§2.4漏洩検査"]
+        AHR["agy-harness/rules/AGENTS.md (§4〜§11)\n実装・供給網・Fast-Path・Hooks概要"]
+        COR["claude-orchestrator-kit/rules/AGENTS.md\n損益分岐点分業・Dual Advisor・バックオフ監視"]
     end
 
-    subgraph L2["2. 機械的ガードレール (agy-harness Smart Hooks)"]
-        CG["command-guard\n(npm/pip/@latest 禁止・ワークスペースrm許容・Decision 1 承認通過)"]
-        TG["test-integrity-guard\n(ワークスペース/.worktrees保護削除・.skip/恒真改ざん検知)"]
-        SG["session-grounding & smart completion-gate\n(40回周期の日付注入 & 変更時のみ証拠ゲート発火)"]
+    subgraph L2["2. 条件発火ルール & オンデマンド専門資産"]
+        MAK["multi-agent-kit (trigger: model_decision)\n常駐コア4体 + references/reviewers/*.md 20体動的生成"]
+        MAI["multi-axis-investigation-kit (trigger: model_decision)\n直交多軸探索・内外両面観測"]
+        GM["grill-me (Lite 4 / Standard 6 / Deep 9)\n& /antigravity-setup コマンド"]
     end
 
-    subgraph L3["3. 適応型オーケストレーション & 専門ワークフロー"]
-        GM["grill-me / grilling\n(9ステップ要件合意・1項目1Ask・2段階反証)"]
-        MA["Mode A/B/C オーケストレーション\n(15ファイル並列バッチ・agy_tool_safety回避・TTFT最小化)"]
-        MAO["Tier 0〜3 リスク比例監査 (3-Strike PDCA)\n(日常セルフ確認 ⇔ 高速Lite/Carbon ⇔ 選抜3〜6体 ⇔ フル15+3体)"]
+    subgraph L3["3. 機械的ガードレール (agy-harness 6 Hooks + Smart Exit Gate)"]
+        CG["command-guard & test-integrity-guard\nワークスペースrm許容・台帳改ざん防御・Phase-1.5/2 & Stage A"]
+        AQ["ask-question-guard & trust-boundary-guard\n無人/Subagent 誤停止・ハング防止"]
+        SG["SessionStart grounding & Smart Stop Gates\nSplit-Brain 検知・証拠ゲート・ネストself変更追跡"]
     end
 
     L1 --> L2 --> L3
 ```
 
-より詳しい設計背景は [docs/PHILOSOPHY.md](./docs/PHILOSOPHY.md) を参照してください。
+詳しい設計背景は [docs/PHILOSOPHY.md](./docs/PHILOSOPHY.md) を、応用構成の事例集は [docs/REFERENCE_ARCHITECTURE.md](./docs/REFERENCE_ARCHITECTURE.md) をご覧ください。
 
 ---
 
-## 📦 同梱されているプラグイン・スキル・ツール一覧
+## 📦 同梱されている汎用コア一覧
 
 ### 1. コア憲法 (`gemini/GEMINI.md`)
 | 節 | 内容 |
 |---|---|
-| **§0 Reasoning Protocol** | Internal-First PAC（高シグナル4地点開示）、サプライズの昇格、**3ストライク視点リセット**（`mindfulness` → 標準 `ask-opus`［最新内蔵 Claude Opus High 動的選択］または `multi-agent-opinion` モードB）、着手前の前提検証、証拠出自に基づく確信度校正、完了前セルフレビュー |
-| **§1 Output Discipline** | 自己評価の証拠義務（コマンド＋exit code / `file:line`）、機能ベースの役割名、迎合抑止（疑問文の中立解釈） |
-| **§2 Side-Effect Boundary** | 書き込み境界、非ブロッキング遅延 Human Gate（`pending_human_review`＋`gemini-decision-1` 承認後再実行検証）、Chrome 144+ DevTools 直結デッドロック禁止 |
+| **§0 Reasoning Protocol** | Internal-First PAC（高シグナル4地点開示）、サプライズ・KPI乖離解明、3ストライク視点リセット（`mindfulness` → `ask-opus` / `multi-agent-opinion`）、前提検証、確信度校正、完了前セルフレビュー、**§0.8 軽量規律・厳密契約** |
+| **§1 Output Discipline** | 証拠必須（コマンド＋exit code / `file:line`）、機能役割名、失敗開示順、疑問文の中立解釈 |
+| **§2 Side-Effect Boundary** | 書き込み境界、**提案型 `ask_question`（1ターン1回・5除外）・プロジェクト事前承認（Phase-1.5）・非ブロッキング `[DEFER_HUMAN_GATE]`**、**§2.3 ブラウザ使い分け**、**§2.4 社外提出物・対外文面の漏洩クロスチェック**、§2.5 外部生成 CLI 規律 |
 
-### 2. 常時展開プラグイン (`gemini/config/plugins/`)
+### 2. コアプラグイン (`gemini/config/plugins/`)
 
-| プラグイン名 | 役割・主な機能 | 同梱スキル / サブエージェント |
+| プラグイン名 | ルール発火 | 役割・主な機能 | 同梱スキル / サブエージェント |
+|---|---|---|---|
+| **`agy-harness`** | 常駐 (`AGENTS.md`) | 実装・安全規律（§4〜§11）＋ 6種の機械的 Lifecycle Hooks（Phase-1.5/2 & Stage A Human Gate、`ask-question-guard`、`SessionStart` Split-Brain 検知、スマート完了ゲート） | `second-opinion-lite` スキル ＋ 6 Hooks（`guard_commands`, `guard_file_edits`, `guard_urls`, `guard_ask_question`, `session_context`, `stop_selfreview` ＋ `_workspace_guard`, `_human_gate_decision`） |
+| **`multi-agent-kit`** | 条件発火 (`trigger: model_decision`) | 監査独立性規律（§3）＋ Tier 0〜3 リスク比例 3-Strike PDCA パイプライン ＋ Lane 2 Swarm 動的モデル解決パネル | スキル: `multi-agent-opinion`, `mindfulness`, `visual-verification-loop`<br>常駐コア4体（`multi-agent-opinion`, `mindfulness-inspector`, `planning-advisor`, `second-opinion-lite`）＋ オンデマンド専門レビュアー20体（`references/reviewers/*.md`） |
+| **`multi-axis-investigation-kit`** | 条件発火 (`trigger: model_decision`) | 認知的閉鎖を防ぐ直交多軸探索・内外両面観測・リフレーミング自己検知 | スキル: `multi-axis-investigation` |
+| **`claude-orchestrator-kit`** | 常駐 (`AGENTS.md`) | 委譲損益分岐点・並列バッチ・適応型バックオフ監視（`180s → 600s → 1800s`）・Dual High Advisor ＆ 内蔵 Opus 軍師 | スキル: `planning-advisor`（Dual High 既定・429自動縮退・§4 相談自走）, `ask-opus`, `claude-exit-review`, `ask-fable`（Human明示＋商用API限定）<br>サブエージェント6体: `carbon-verifier`, `senior-architect-advisor`, `flash-runner`, `flash-implementer`, `flash-investigator`, `flash-e2e-verifier` |
+
+### 3. 日常スキル・コマンド・スクリプト・テンプレート
+| 種類 | 名前 | 使いどころ |
 |---|---|---|
-| **`agy-harness`** | 実装規律（§4〜§11）＋ 5種の機械的 Lifecycle Hooks（ワークスペース対応 `rm` ＋ `gemini-decision-1` 第2フェーズ承認検証） | `second-opinion-lite` ＋ 5 Python Hooks（`guard_commands`, `guard_file_edits`, `guard_urls`, `session_context`, `stop_selfreview` ＋ `_workspace_guard`, `_human_gate_decision`） |
-| **`multi-agent-kit`** | 監査独立性規律（§3）＋ Tier 0〜3 リスク比例 3-Strike PDCA レビューパイプライン | スキル: `multi-agent-opinion`, `mindfulness`, `visual-verification-loop`<br>サブエージェント: ステージ1専門レビュアー15体 ＋ ステージ2複眼監査3体 ＋ 計画前アドバイザー `planning-advisor` ＋ `second-opinion-lite` ＋ `web-production-readiness-reviewer` ＋ `stripe-billing-readiness-reviewer` ＋ `visual-verification-reviewer` |
-| **`multi-axis-investigation-kit`** | 1つの発見で探索を止めない直交多軸調査・内外両面観測・反証チェック | スキル: `multi-axis-investigation` |
-| **`claude-orchestrator-kit`** | メインモデル別の損益分岐点分業・レイテンシ最適化（Mode A/B/C）と内蔵 Opus/Carbon 計画助言・軍師・出口監査ゲート | スキル: `planning-advisor`（着手前の横断設計助言・Single/Dual High）, `ask-opus`（実装中の難所相談・最新内蔵 Claude Opus High 動的選択）, `claude-exit-review`, `ask-fable`（Human明示＋商用API限定）<br>サブエージェント: `carbon-verifier`, `senior-architect-advisor`, `flash-runner`, `flash-implementer`, `flash-investigator`, `flash-e2e-verifier` |
-
-### 3. 日常ワークフロー単体スキル (`gemini/config/skills/` & `tools/`)
-
-| スキル名 | 使いどころ |
-|---|---|
-| **`grill-me` / `grilling`** | `/grill-me` または `/grilling` で起動。場当たり的な小出し質問やゴール未合意の TODO 化を禁止し、**「①初期調査 → ②ゴール合意Ask → ③複数軸調査 → ④方針Ask（1項目1Ask・セクション混同禁止） → ⑤詳細調査 → ⑥調査反証レビュー → ⑦TODO詳細Ask（1項目1Ask） → ⑧Plan反証レビュー＆確定 → ⑨実装開始」** の9ステップを徹底します。 |
-| **`package-supply-chain`** | JavaScript/TypeScript での `pnpm`、Python での `uv`、固定バージョンと lockfile 同期の具体的なコマンド置換表。 |
-| **`antigravity-project-setup`** | 新規プロジェクト開始時に「このプロジェクトを Antigravity 用に初期化して」と頼むと、`~/.agent/antigravity-project-setup/setup.js` を実行してプロジェクト専用の `GEMINI.md`・`AGENTS.md`・`.agents/plugins/project-agent-kit/` 一式を生成します。 |
+| **スキル** | `grill-me` / `grilling` | `/grill-me`（または `/grilling`）で起動。Tier S（Lite 4-step 既定）/ Tier M（Standard 6-step）/ Tier L（Deep 9-step）のリスク比例アラインメント。 |
+| **スキル** | `package-supply-chain` | `pnpm` / `uv` 優先、固定バージョン、lockfile 同期コマンド置換表。 |
+| **スキル＋コマンド** | `antigravity-project-setup` ＋ `/antigravity-setup` | 新規プロジェクトで `/antigravity-setup` を実行し、`~/.agent/antigravity-project-setup/setup.js` でプロジェクト専用ルール・サブエージェント一式を自動生成。 |
+| **Stop Hook** | `process-review-gate.mjs` | Tier 0 素通し・空 `catch` 検知・コード変更（2ファイル以上/25行以上/`flash-implementer`/ネスト `self`）後の必須出口監査ゲート（Node.js 利用可能時に自動導入）。 |
+| **設定テンプレート** | `trusted_project_policies.example.json` / `allowed_domains.local.example.txt` | Phase-1.5 事前承認ポリシー台帳と信頼ドメイン拡張のサンプルテンプレート（既存のローカル設定ファイルは上書きしません）。 |
 
 ---
 
-## 🔄 モデル適応オーケストレーション (Mode A / B / C)
+## 🛡️ 内蔵モデル完結の標準設計と利用規約ガード（ToS 完全準拠）
 
-`claude-orchestrator-kit` は、あなたが Antigravity のモデルピッカーで選んだメインモデルに合わせて自動で立ち回りを切り替えます：
-
-- **Mode A: `Gemini 4` 上位・オーケストレーター系（`Neon` / `Carbon` / `Argon` 等）選択時【主力推奨】**
-  - **メイン直接実行**: 要件分解・設計判断・コアロジック実装・**15ファイル以内（他プロジェクト横断含む）の並列 `read_file`/`grep`**・**10秒以内の単発コマンド**・スクリーンショット最終目視判定を直接高速処理（1ターン5〜15件並列ツールバッチ推奨）。
-  - **Flash / Hydrogen ワーカー群**: 長大ログのフルビルド・全テスト実行（`flash-runner`）、**16ファイル以上または独立3軸以上の広域並列調査**（`flash-investigator`）、スコープ明確な定型実装（`flash-implementer`）へ委譲し、上位モデルの思考トークン浪費と待ち時間（TTFT）を最小化。
-- **Mode B: `Gemini` 高速実行系（`Hydrogen` / `Flash`）選択時**
-  - 日常の軽微な改修や単発タスクをサブエージェント起動オーバーヘッドなしで最速直接実行。難所のみ `Model: "pro"`（または `ask-opus` / `multi-agent-opinion` §4 Swarm パネル）で上位モデルを召喚。
-- **Mode C: `Claude`（Antigravity 内蔵 Opus / Sonnet）選択時**
-  - 入口（要件分解・設計）と出口（最終反証レビュー）だけを Claude が担い、中間の調査・実装・テスト実行をすべて Flash サブエージェントに任せることで Claude クオータを大幅に節約。
-
----
-
-## 🛡️ 内蔵モデル完結の標準設計と外部 API 利用規約ガード（ToS 完全準拠）
-
-通常運用は **すべて Antigravity 内蔵ファーストパーティ機能だけで完結** し、個人向け定額サブスクリプション（`claude.ai` Pro/Max OAuth）を他社ハーネスから自動呼び出しすることによる利用規約リスクや、意図しない API 従量課金を機械的に遮断しています：
+通常運用は **すべて Antigravity 内蔵ファーストパーティ機能だけで完結** し、個人向け定額サブスクリプション（`claude.ai` Pro/Max OAuth）への自動アクセスや意図しない API 従量課金を機械的に遮断しています：
 
 | 機能・スキル | 標準動作（デフォルト・追加課金ゼロ・規約100%クリーン） | Human 明示指示 ＋ 商用 `ANTHROPIC_API_KEY` 設定時のオプション動作 |
 |---|---|---|
-| **`planning-advisor` / `ask-opus` / `ask-fable`**（事前計画助言 / 難所軍師） | **`planning-advisor`**（着手前）＆ **`ask-opus`**（実装中）: `swarm(action="models")` で最新内蔵 `Claude Opus (High)` / `Carbon (High)` を動的選択し単体または Dual 並列召喚（Mode C 時は内蔵サブエージェント使用） | **`ask-fable`**: Human が明示指示（`--human-authorized`）した重要タスクのみ、`--bare` モード（OAuth非読取）で外部 `claude-fable-5-2` API に読取専用相談 |
-| **`claude-exit-review`**（出口反証監査） | 内蔵サブエージェント **`carbon-verifier`**（または通常ロジックは `second-opinion-lite`）が差分＋画像を高速バッチ監査 | Human 明示指示時のみ `exit_review.py --human-authorized`（`--bare` + 商用 API キー必須）で外部 `claude-fable-5-2` 監査 |
-| **`multi-agent-opinion`（Lane 1 / Lane 2 Swarm）** | **Lane 1**: `invoke_subagent` で専門役（`flash`）＋ **`mindfulness-inspector`**（`inherit`）<br>**Lane 2 (§4)**: 節目・異種ベンダー監査時は `swarm(action="models")` で最新 Fast / Frontier / Claude Opus を動的指名して2フェーズ独立査読 | Human 明示指示時のみ `sonnet_inspect.py --human-authorized`（`--bare` + 商用 API キー必須）で外部 `claude-fable-5-2` 再検査 |
-| **ブラウザ確認・画面撮影** | Antigravity 標準内蔵の **`browser` サブエージェント** または Playwright ヘッドレス実行（`cdp-relay` 導入環境では拡張中継も利用可） | ※デッドロックする `chrome_devtools` 直結は常時ブロック |
+| **`planning-advisor` / `ask-opus`** | `swarm(action="models")` で最新内蔵 `Claude Opus (High)` / `Gemini 4 Carbon (High)` を動的選択（`planning-advisor` は Dual High 既定・429/0% 時 1 本自動縮退） | **`ask-fable`**: Human 明示（`--human-authorized`）＋ `--bare`（OAuth 非読取）＋商用 API キー時のみ実行 |
+| **`claude-exit-review`** | 内蔵 `carbon-verifier` / `second-opinion-lite` が差分＋画像を高速バッチ監査 | Human 明示時のみ `exit_review.py --human-authorized`（`--bare` + 商用 API キー必須） |
+| **`multi-agent-opinion`** | Lane 1: `invoke_subagent`（常駐コア＋オンデマンド20体）＋ `mindfulness-inspector`<br>Lane 2 (§4): `swarm(action="models")` 動的解決パネル | Human 明示時のみ `sonnet_inspect.py --human-authorized`（`--bare` + 商用 API キー必須） |
 
-詳細は [docs/CUSTOMIZATION_GUIDE.md](./docs/CUSTOMIZATION_GUIDE.md) をご覧ください。
+カスタマイズ手順の詳細は [docs/CUSTOMIZATION_GUIDE.md](./docs/CUSTOMIZATION_GUIDE.md) をご覧ください。
 
 ---
 
 ## 🧪 リポジトリの自己検証
 
-ルールファイルの 24,000 バイト上限チェック、個人情報・固有パスのゼロ件スキャン、JSON / YAML frontmatter / Python / Node 構文チェック、各種 Hook 動作テスト（v2.30+ 二重クォート引数・Round 2 `send_message` 再監査対応含む）、および隔離ディレクトリへのインストール＆アンインストール往復テストを1コマンドで実行できます：
+ルール単体 `< 24,000B`・常駐ルール合計 `< 20,000B` チェック、個人情報・固有パス・プライベート語句のゼロ件スキャン、JSON / YAML frontmatter / Python / Node 構文チェック、全6種 Hook（Phase-1.5 / Stage A / `ask-question-guard` / Split-Brain / `process-review-gate` 含む）スモークテスト、および隔離ディレクトリへのインストール＆アンインストール往復テストを1コマンドで実行できます：
 
 ```bash
 python3 scripts/verify.py

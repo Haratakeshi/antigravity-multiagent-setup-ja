@@ -3,15 +3,12 @@ name: cross-domain-combinatorial-auditor
 inheritCustomizations: false
 excludeDefaultComponents: true
 rules:
-  - ~/.gemini/config/plugins/multi-agent-kit/rules/AGENTS.md
+  - ~/.gemini/config/plugins/multi-agent-kit/rules/audit-independence.md
 description: Combinatorial attack, multi-feature simultaneous firing, and complex state deadlock discovery specialist
 model: inherit
 tools:
-  - view_file
-  - grep_search
-  - list_dir
+  - read_file
   - search_web
-  - read_url_content
   - send_message
 subagent: true
 ---

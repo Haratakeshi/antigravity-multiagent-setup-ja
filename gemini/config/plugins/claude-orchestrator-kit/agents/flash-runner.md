@@ -10,9 +10,7 @@ subagent: true
 tools:
   - run_command
   - manage_task
-  - view_file
-  - grep_search
-  - list_dir
+  - read_file
   - send_message
 ---
 
