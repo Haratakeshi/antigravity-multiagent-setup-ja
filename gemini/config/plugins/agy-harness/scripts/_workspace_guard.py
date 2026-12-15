@@ -5,16 +5,19 @@ import fnmatch
 import os
 import re
 import sys
+import tempfile
 
 IS_DARWIN = sys.platform == "darwin"
-IS_CASE_INSENSITIVE = IS_DARWIN or os.name == "nt"
+IS_WINDOWS = os.name == "nt"
+IS_CASE_INSENSITIVE = IS_DARWIN or IS_WINDOWS
 
 FORBIDDEN_TMP_CHARS = frozenset("$`\n\r\x00~*?[]{}()\\|;&<> \t")
 FORBIDDEN_WS_CHARS = frozenset("$`\n\r\x00~*?[]{}()\\|;&<>")
+_WIN_DRIVE_ABS_RE = re.compile(r"^[A-Za-z]:[/\\]")
 
 SCRATCH_ROOT_RE = re.compile(
-    r"^((?:/Users|/home)/[A-Za-z0-9._-]+/\.gemini/antigravity/brain/[0-9a-fA-F-]{8,}/scratch)(?:/(.*))?$",
-    re.IGNORECASE if IS_DARWIN else 0,
+    r"^((?:(?:/Users|/home|[A-Za-z]:/Users)/[A-Za-z0-9._-]+/\.gemini/antigravity/brain/[0-9a-fA-F-]{8,}/scratch))(?:/(.*))?$",
+    re.IGNORECASE if IS_CASE_INSENSITIVE else 0,
 )
 
 FORBIDDEN_WORKSPACE_EXACT = frozenset({
@@ -25,9 +28,13 @@ FORBIDDEN_WORKSPACE_PREFIXES = (
     "/System", "/Library", "/Applications", "/etc", "/private/etc",
     "/usr", "/bin", "/sbin", "/opt", "/tmp", "/private/tmp", "/dev", "/cores",
 )
+FORBIDDEN_WIN_TOP_DIRS = frozenset({
+    "windows", "program files", "program files (x86)", "programdata",
+    "system volume information", "$recycle.bin", "recovery", "perflogs",
+})
 PRIVATE_HOME_BLOCKED_SUBDIRS = frozenset({
-    "desktop", "documents", "downloads", "pictures", "movies", "music",
-    "library", ".ssh", ".gnupg", ".aws", ".kube", ".docker", ".claude",
+    "desktop", "documents", "downloads", "pictures", "movies", "music", "videos",
+    "library", "appdata", ".ssh", ".gnupg", ".aws", ".kube", ".docker", ".claude",
     ".config", ".trash", ".local",
 })
 PROTECTED_WS_COMPONENTS = frozenset({".git", ".worktrees"})
@@ -51,15 +58,27 @@ def safe_fnmatchcase(name: str, pat: str, *, on_error: bool = False) -> bool:
         return on_error
 
 
+def is_abs_path(path: str) -> bool:
+    """Return True if path is a POSIX absolute path ('/...') or Windows drive absolute path ('C:/...' / 'C:\\...')."""
+    return bool(path) and (path.startswith("/") or bool(_WIN_DRIVE_ABS_RE.match(path)))
+
+
+def _to_slash_path(path: str) -> str:
+    if IS_WINDOWS or _WIN_DRIVE_ABS_RE.match(path):
+        return path.replace("\\", "/")
+    return path
+
+
 def norm_cmp_path(path: str) -> str:
-    """Normalize path string for platform case semantics (case-insensitive on macOS and Windows)."""
-    return path.lower() if IS_CASE_INSENSITIVE else path
+    """Normalize path string for platform case & separator semantics (case-insensitive on macOS and Windows)."""
+    p = _to_slash_path(path)
+    return p.lower() if IS_CASE_INSENSITIVE else p
 
 
 def same_or_under_path(path: str, prefix: str) -> bool:
     """Return True iff path equals prefix or lies strictly beneath prefix + '/' (platform case-aware)."""
-    p_cmp = norm_cmp_path(path.rstrip("/"))
-    pfx_cmp = norm_cmp_path(prefix.rstrip("/"))
+    p_cmp = norm_cmp_path(path).rstrip("/")
+    pfx_cmp = norm_cmp_path(prefix).rstrip("/")
     return bool(pfx_cmp) and (p_cmp == pfx_cmp or p_cmp.startswith(pfx_cmp + "/"))
 
 
@@ -72,16 +91,25 @@ def strip_leading_dotslash(rel: str) -> str:
 
 
 def is_valid_env_tmpdir(env_tmpdir: str) -> bool:
-    """Return True iff env_tmpdir resolves strictly within macOS/POSIX temp directories."""
+    """Return True iff env_tmpdir resolves strictly within OS temp directories (POSIX /tmp, macOS /var/folders, Windows Temp)."""
     if not env_tmpdir:
         return False
-    tmp_root_real = os.path.realpath("/tmp")
     try:
         et_real = os.path.realpath(env_tmpdir)
     except OSError:
         return False
-    et_cmp = norm_cmp_path(et_real)
-    tmp_cmp = norm_cmp_path(tmp_root_real)
+    et_cmp = norm_cmp_path(et_real).rstrip("/")
+    if IS_WINDOWS or _WIN_DRIVE_ABS_RE.match(et_real):
+        sys_tmp_cmp = norm_cmp_path(os.path.realpath(tempfile.gettempdir())).rstrip("/")
+        if et_cmp == sys_tmp_cmp or et_cmp.startswith(sys_tmp_cmp + "/"):
+            return True
+        if re.match(r"^[a-z]:/users/[^/]+/appdata/local/temp(?:/|$)", et_cmp):
+            return True
+        if re.match(r"^[a-z]:/windows/temp(?:/|$)", et_cmp):
+            return True
+        return False
+    tmp_root_real = os.path.realpath("/tmp")
+    tmp_cmp = norm_cmp_path(tmp_root_real).rstrip("/")
     return (
         et_cmp == tmp_cmp
         or et_cmp.startswith(tmp_cmp + "/")
@@ -101,7 +129,7 @@ def _walk_components_no_symlink_escape(
     deepest = base_dir
     n_parts = len(check_parts)
     for idx, part in enumerate(check_parts):
-        cur = cur + "/" + part
+        cur = os.path.join(cur, part)
         is_last = idx == n_parts - 1
         if os.path.islink(cur):
             if not (allow_leaf_symlink and is_last):
@@ -200,12 +228,22 @@ def validate_rel_subpath_under_root(
 
 
 def _has_forbidden_workspace_prefix(norm_path: str) -> bool:
-    cmp_p = norm_cmp_path(norm_path)
+    cmp_p = norm_cmp_path(norm_path).rstrip("/")
+    if not cmp_p or re.fullmatch(r"[a-z]:", cmp_p):
+        return True
     if cmp_p in {norm_cmp_path(x) for x in FORBIDDEN_WORKSPACE_EXACT}:
         return True
     for pfx in FORBIDDEN_WORKSPACE_PREFIXES:
         cp = norm_cmp_path(pfx)
         if cmp_p == cp or cmp_p.startswith(cp + "/"):
+            return True
+    if re.match(r"^[a-z]:/", cmp_p):
+        win_parts = [p for p in cmp_p.split("/") if p]
+        if len(win_parts) >= 2 and win_parts[1] in FORBIDDEN_WIN_TOP_DIRS:
+            return True
+        if len(win_parts) <= 3 and len(win_parts) >= 2 and win_parts[1] == "users":
+            return True
+        if re.match(r"^[a-z]:/users/[^/]+/appdata/local/temp(?:/|$)", cmp_p):
             return True
     if cmp_p.startswith(norm_cmp_path("/private/var/")) and not cmp_p.startswith(norm_cmp_path("/private/var/folders/")):
         return True
@@ -218,8 +256,8 @@ def normalize_safe_workspace_roots(workspace_paths: object) -> list[tuple[str, s
     """Validate and return deduplicated (raw_norm, real_norm) pairs for concrete project workspace roots."""
     if not isinstance(workspace_paths, list) or not workspace_paths:
         return []
-    home_raw = os.path.normpath(os.path.expanduser("~")).rstrip("/")
-    home_real = os.path.realpath(os.path.expanduser("~")).rstrip("/")
+    home_raw = _to_slash_path(os.path.normpath(os.path.expanduser("~"))).rstrip("/")
+    home_real = _to_slash_path(os.path.realpath(os.path.expanduser("~"))).rstrip("/")
     home_raw_cmp = norm_cmp_path(home_raw)
     home_real_cmp = norm_cmp_path(home_real)
     out: list[tuple[str, str]] = []
@@ -228,16 +266,17 @@ def normalize_safe_workspace_roots(workspace_paths: object) -> list[tuple[str, s
     for ws in workspace_paths:
         if not isinstance(ws, str) or not ws or any(c in "\x00\n\r" for c in ws):
             continue
-        if not ws.startswith("/"):
+        if not is_abs_path(ws):
             continue
-        if ".." in [p for p in ws.split("/") if p]:
+        ws_slash = _to_slash_path(ws)
+        if ".." in [p for p in ws_slash.split("/") if p]:
             continue
-        raw_trimmed = ws.rstrip("/")
+        raw_trimmed = ws.rstrip("/\\")
         if not raw_trimmed or os.path.islink(raw_trimmed) or not os.path.isdir(raw_trimmed):
             continue
-        raw_norm = os.path.normpath(raw_trimmed).rstrip("/")
+        raw_norm = _to_slash_path(os.path.normpath(raw_trimmed)).rstrip("/")
         try:
-            real_norm = os.path.realpath(raw_norm).rstrip("/")
+            real_norm = _to_slash_path(os.path.realpath(raw_trimmed)).rstrip("/")
         except OSError:
             continue
         if not raw_norm or not real_norm:
@@ -448,14 +487,16 @@ def validate_workspace_rel_subpath(
 
 def match_workspace_path(abs_path: str, ws_roots: list[tuple[str, str]]) -> tuple[str, str] | None:
     """If abs_path lies strictly beneath a normalized workspace root, return (ws_real, rel_subpath)."""
-    if not abs_path or not ws_roots or not abs_path.startswith("/"):
+    if not abs_path or not ws_roots or not is_abs_path(abs_path):
         return None
-    abs_cmp = norm_cmp_path(abs_path)
+    abs_slash = _to_slash_path(abs_path)
+    abs_cmp = norm_cmp_path(abs_slash)
     for raw_norm, real_norm in ws_roots:
         for base in (raw_norm, real_norm):
-            base_cmp = norm_cmp_path(base)
+            base_slash = _to_slash_path(base).rstrip("/")
+            base_cmp = norm_cmp_path(base_slash)
             if abs_cmp.startswith(base_cmp + "/"):
-                rel = abs_path[len(base) + 1 :].lstrip("/")
+                rel = abs_slash[len(base_slash) + 1 :].lstrip("/")
                 if rel:
                     return real_norm, rel
                 return None
@@ -486,15 +527,16 @@ def validate_initial_cwd_in_workspace(
     ws_roots: list[tuple[str, str]],
 ) -> tuple[str, str] | None:
     """Return (ws_real, cwd_real) iff initial_cwd is a concrete non-symlink dir inside an active ws root."""
-    if not initial_cwd or not ws_roots or not initial_cwd.startswith("/"):
+    if not initial_cwd or not ws_roots or not is_abs_path(initial_cwd):
         return None
     if any(c in "\x00\n\r" for c in initial_cwd):
         return None
-    raw_cwd_norm = os.path.normpath(initial_cwd).rstrip("/")
-    if not raw_cwd_norm or not os.path.isdir(raw_cwd_norm):
+    raw_cwd_trimmed = initial_cwd.rstrip("/\\")
+    if not raw_cwd_trimmed or not os.path.isdir(raw_cwd_trimmed):
         return None
+    raw_cwd_norm = _to_slash_path(os.path.normpath(raw_cwd_trimmed)).rstrip("/")
     try:
-        cwd_real = os.path.realpath(raw_cwd_norm).rstrip("/")
+        cwd_real = _to_slash_path(os.path.realpath(raw_cwd_trimmed)).rstrip("/")
     except OSError:
         return None
 

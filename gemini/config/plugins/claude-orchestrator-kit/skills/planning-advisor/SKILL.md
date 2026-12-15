@@ -1,6 +1,6 @@
 ---
 name: planning-advisor
-description: "計画時点の横断設計アドバイザー（Claude Code Advisor Strategy の Antigravity 実装）。Neon 等の主担当が実装へ踏み切る前に、Swarm 動的モデル解決で最新内蔵 Claude Opus (High) × Gemini 4 Carbon (High) を標準既定で Dual 並列召喚（片系 429・残 0% 時のみ生存側 1 本へ自動縮退）し、責務境界・不可逆地雷・代替構造の短い戦略助言を取得する。"
+description: "計画時点の横断設計アドバイザー。着手前に Swarm 動的選択で最新内蔵 Claude Opus (High) × Gemini 4 Carbon (High) を Dual 並列召喚（429/0%時1本縮退）し、責務境界・不可逆地雷・代替案を取得する。"
 ---
 
 # planning-advisor: 計画時点の横断設計アドバイザー召喚スキル
@@ -21,12 +21,12 @@ Claude Code の **Advisor Strategy**（高速な主担当＝`Orchestrator (Neon)
 ### 呼ぶべき場面（Call）
 - 複数モジュール・パッケージ横断の変更、API / スキーマ / 契約変更、大規模リファクタの着手前
 - 不可逆コストが高い作業（DB移行、永続化データ形式変更、認証/決済、状態遷移・非同期排他設計）の前
-- `grill-me` / `grilling` の Step 8（Deep）または Step 5（Standard）で横断的な blind-spot を潰したいとき
+- `grill-me` / `grilling` の Step 8（最終 Plan 策定前）で横断的な blind-spot を潰したいとき
 - ユーザーから「計画時点で Advisor に聞いて」「横断設計のアドバイスをもらって」等と指示されたとき
 
 ### 呼ばない場面（Skip — Break-Even 厳守）
 - Tier 0 の単一ファイル・軽微修正や定型ボイラープレート（主担当 `Neon` が直接実装した方が速い）
-- **初期オリエンテーション完了前**: 関連ファイル・現行契約・実装ドラフトを主担当がまだ集めていない状態で丸投げしない（まず主担当が `read_file` / `grep` または `flash-investigator` で地図とドラフトを用意してから召喚する）。
+- **初期オリエンテーション完了前**: 関連ファイル・現行契約・実装ドラフトを主担当がまだ集めていない状態で丸投げしない（まず主担当が `read_file` / `agy-batch` または `flash-investigator` で地図とドラフトを用意してから召喚する）。
 
 ---
 
@@ -61,49 +61,16 @@ Claude Code の **Advisor Strategy**（高速な主担当＝`Orchestrator (Neon)
 ---
 
 ### Step 2: 並列ブリーフ投入（Phase 1 独立助言）
-
-標準既定の **Dual High** では、1ターンで `plan-opus-advisor` と `plan-carbon-advisor` の **2 本を同時に `swarm(action="add", ...)`** で起動し、**そのターンは他のボードツールを呼ばずに終了**して返信を待ちます（同一会話で名前が `kill` 済みの場合は `plan-opus-advisor-2` / `plan-carbon-advisor-2` のように連番）。片系が `0%` のときのみ生存側 1 本を起動します。
-
-```json
-[
-  {
-    "action": "add",
-    "name": "plan-opus-advisor",
-    "model": "<Step 1 で動的選択した最新 claude-opus-*-high>",
-    "workspace": "inherit",
-    "brief": "あなたは計画時点の横断設計アドバイザー（Read-Only）です。最初に理念 SSOT ファイル `~/.gemini/config/plugins/multi-agent-kit/agents/planning-advisor.md` を read_file で読み込み、その制約・横断チェック6軸・探索予算・5セクション簡潔フォーマットを厳守してください。\n\n- 製品コード編集・実行コマンド・ボード上の他メンバーへの追随は禁止です。\n- 完了時は `@coordinator [done]` を先頭に付けて1投稿のみ返してください（追加ヘルパーは起動しないこと）。\n\n【達成ゴール】\n<この実装で実現したいこと・非ゴール>\n\n【主担当の初期調査・実装計画ドラフト】\n<方針・変更予定概要>\n\n【参照対象ファイル・横断接続先（実コードを確認すること）】\n<対象ファイル・呼び出し元・契約・設定ファイルの絶対パス一覧>\n\n【守るべき不変条件・制約】\n<後方互換・データ移行・SLA・運用規約>"
-  },
-  {
-    "action": "add",
-    "name": "plan-carbon-advisor",
-    "model": "<Step 1 で動的選択した最新 gemini-4-carbon-high>",
-    "workspace": "inherit",
-    "brief": "あなたは計画時点の横断設計アドバイザー（Read-Only・メタ認知/構造精読担当）です。最初に理念 SSOT ファイル `~/.gemini/config/plugins/multi-agent-kit/agents/planning-advisor.md` を read_file で読み込み、その制約・横断チェック6軸・探索予算・5セクション簡潔フォーマットを厳守してください。\n\n- 製品コード編集・実行コマンド・ボード上の他メンバーへの追随は禁止です。\n- 完了時は `@coordinator [done]` を先頭に付けて1投稿のみ返してください（追加ヘルパーは起動しないこと）。\n\n【達成ゴール】...\n【主担当の初期調査・実装計画ドラフト】...\n【参照対象ファイル・横断接続先】...\n【守るべき不変条件・制約】..."
-  }
-]
-```
+- 標準既定の **Dual High** では、1ターンで `plan-opus-advisor` と `plan-carbon-advisor` の **2本を同時に `swarm(action="add", workspace="inherit", ...)`** で起動し、各 `brief` で `~/.gemini/config/plugins/multi-agent-kit/agents/planning-advisor.md` の `read_file` と Read-Only 独立回答（`@coordinator [done]`）を指示してターンを終了します。
+- JSON ブリーフ全文テンプレートは [`references/brief-templates-and-autonomous.md`](./references/brief-templates-and-autonomous.md) を参照してください。
 
 ### Step 3: 収束（意見割れ時の Phase 2）とクリーンアップ
 1. 起床後、`read_board(since=0)` で助言を取得します。
-2. **Dual High 時の最小クロス確認**: Opus と Carbon で `RETHINK` / `GO` が割れた場合や、指摘した地雷に明確な見解対立がある場合のみ、投稿番号（`#seq`）を指して 1 回だけボード上で突合します（例: `@plan-carbon-advisor #2 の Opus 見解（二重正本リスク）を実コード file:line で反証・検証して`）。一致または補強のみならクロス確認なしで即採用へ進みます。
-3. 主担当側で指摘 `file:line` を実コード照合（§3.4）し、計画（`implementation_plan.md` 等）へ反映したうえで、不要になった Advisor ワーカーを `swarm(action="kill", name="...")` で終了します。
+2. Opus と Carbon で `RETHINK` / `GO` が割れた場合のみ `#seq` を指して1回だけクロス確認し、一致時は即採用します。
+3. 指摘 `file:line` を実コード照合（§3.4）して計画へ反映後、ワーカーを `swarm(action="kill", name="...")` で終了します。
 
 ---
 
 ## 4. Advisor 相談自走プロトコル（「Advisor と相談しながら進めて」依頼時・SSOT）
 
-ユーザーから「Advisor と相談しながら進めて／組み込んで」「レビューを受けて課題解消したらそのまま実装して」等の指示を受けた場合は、**方針・細部の途中 Ask を挟まず推奨設定でゴール（実装・検証・Tier 1+ 出口監査）まで一気通貫で完走**します。
-
-1. **優先順位（`GEMINI.md §0.3` と整合）**:
-   - **明示的 `/grill-me`・`/grilling` ＞ Advisor 相談自走指示 ＞ `§0.3` 暗黙の曖昧トリガ**。
-   - 自走中は `§0.3` の暗黙曖昧トリガで人間へ Ask する代わりに **Advisor へ相談して推奨設計へ収束**させます（例外: ゴール自体が不明で着手不能な場合のみ冒頭に 1 回だけ `ask_question`）。
-2. **冒頭チェックと推奨既定の自動採用**:
-   - 冒頭で `§0.3` の前提検証（目的・確認済み事実・完了条件）を 1 回出力します。
-   - `planning-advisor` の `【着手前確認事項】` や軽微な設計分岐は人間へ横流しせず、**推奨設定（最小変更 SSOT・安全側フォールバック・Advisor 推奨案）**で自律採用し、採用した決定は最終報告の **「自律判断ログ（選択・根拠・巻き戻し方法）」** に記録します。
-3. **Advisor 指摘の自律解消（最大 2 ラウンド）**:
-   - Advisor の指摘は必ず `file:line` の一次コード・実測事実で照合してから修正・計画反映し、1 指摘あたり最大 2 ラウンドで収束させます（Dual 割れ時は Step 3 の 1 回突合のみ）。
-   - `RETHINK` かつ前提崩壊など推奨既定では吸収不能な場合のみ `ask_question` で人間確認へ切り替え、未解消の検証仮定は `status: unverified` として開示します。
-4. **安全境界・出口監査の不変条件**:
-   - `GEMINI.md §2.2` の非緩和項目（`staging`/`prod` デプロイ、`git push --force`、復旧困難破壊操作、外部送信・課金・権限変更）および `[DEFER_HUMAN_GATE]` は緩和しません。スキップして達成可能な実装・テスト・出口監査を完走した上で、ターン末尾の 1 回に集約して `pending_human_review` ＋ `ask_question`（対話時）へ送ります。
-   - ガード・フック・ルール変更を行う場合は、**変更前バックアップ・既存/新規テスト通過・セキュリティ観点の Tier 1+ 出口監査（`carbon-verifier` 等。Advisor は出口監査を代替しない）・差分報告**を必須とします（`trusted_project_policies.json` 等の保護台帳は自律改変禁止のまま維持）。
-   - 実装途中の同期相談で Stop ゲートのターン境界（`USER_INPUT`）を乱さない設計が望ましい場面では、`invoke_subagent` 経由（Step 3 備考のルート）を優先できます。
+「Advisor と相談しながら進めて／レビューを受けてそのまま実装して」等の指示時は、途中 Ask を挟まず **推奨設定採用 → 指摘自律解消（最大2R） → 実装・検証・Tier 1+ 出口監査** まで完走し、最終報告に **「自律判断ログ（選択・根拠・巻き戻し方法）」** を記載します（優先順位: 明示 `/grill-me` ＞ Advisor 相談自走 ＞ `§0.3` 暗黙曖昧トリガ；`GEMINI.md §2.2` 安全境界・保護台帳は非緩和）。詳細な自走4規則は [`references/brief-templates-and-autonomous.md`](./references/brief-templates-and-autonomous.md) を参照してください。

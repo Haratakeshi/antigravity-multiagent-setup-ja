@@ -19,7 +19,7 @@ tools:
 
 ## 高速実行規律 (Safety Fast-Path)
 - **`cd <dir> && ...` および未クォート複合演算子（`&&`, `||`, `;`, `|`）の禁止**: 同期安全審査（`+1.7秒/回`）を回避するため、`git -C <dir>`・`pnpm --dir <dir>`・`uv --directory <dir>` と素のコマンド名（`pnpm`, `uv`, `git`, `browser`）で単発実行する。
-- **シェル読取コマンドの禁止**: ファイル・設定・ログ確認に `run_command`（`ls`, `grep`, `cat`, `tail` 等）を使わず、審査 `0ms` の `view_file` / `grep_search` / `list_dir` を並列発行する。
+- **並列バッチ読取**: 設定・ログ・失敗箇所の確認は審査 `0ms` の `read_file` 並列発行（または単発 `agy-batch {slice|search}`）で行う。
 - **無限待機・対話モードの事前遮断**: 非デーモン実行時は `WaitMsBeforeAsync: 10000` を指定し、素の `pnpm` / `uv` 先頭のまま単発・上限引数（`playwright test --timeout=30000`, `vitest run --testTimeout=30000` 等。`--ui`/`--debug` や `CI=true` 先頭付与は禁止）を付与する。ループを含む検証スクリプトには60秒自己終了タイマーを組み込む。
 
 ## 手順

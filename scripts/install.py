@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
-"""Portable installer for antigravity-multiagent-setup-ja (v2.0).
+"""Portable installer for antigravity-multiagent-setup-ja (v2.1).
 
 Features:
 - Zero third-party dependencies (Python 3.9+ standard library only)
-- `--check`: Inspects target machine capabilities (Python, Node, pnpm, uv, Claude CLI, Phase-1.5/2 Human Gate)
+- Full macOS / Linux / Windows 10 & 11 support (UTF-8 I/O, Windows Store python3 stub avoidance, agy-batch.cmd wrapper)
+- `--check`: Inspects target machine capabilities (Python, Node, pnpm, uv, Claude CLI, Phase-1.5/2 & Stop Decision-1 Human Gate)
 - `--dry-run`: Previews all file operations without writing anything
 - Persistent baseline backup (`~/.gemini/backups/setup-baseline/`) that preserves the user's true
   pre-install state across repeated `install.py` runs and tracks newly created files for clean uninstall
 - Ignores `__pycache__`, `*.pyc`, `*.pyo`, and `.DS_Store` when copying or backing up
 - Dynamically resolves `~` rule paths in custom agent & on-demand reviewer frontmatters for target `$HOME`
-- Adapts hook runner (`python3` vs `python`) on Windows if `python3` alias is absent
+- Adapts hook runner (`python3` vs working `python` / `py -3` with `-X utf8` on Windows) avoiding WindowsApps stubs
 - Never clobbers `~/.gemini/config/config.json`, `trusted_project_policies.json`, or `allowed_domains.local.txt`
 """
 from __future__ import annotations
@@ -20,9 +21,17 @@ import os
 import platform
 import shutil
 import stat
+import subprocess
 import sys
 from datetime import datetime
 from pathlib import Path
+
+for _stream in (sys.stdin, sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure"):
+        try:
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PAYLOAD_GEMINI = REPO_ROOT / "gemini"
@@ -58,12 +67,58 @@ BASELINE_DIR_NAME = "setup-baseline"
 
 def detect_cli(name: str, extra_paths: list[Path] | None = None) -> str | None:
     hit = shutil.which(name)
-    if hit:
+    if hit and not _is_windows_store_python_stub(hit):
         return hit
     for p in extra_paths or []:
-        if p.is_file() and os.access(p, os.X_OK):
+        if p.is_file() and (os.name == "nt" or os.access(p, os.X_OK)):
             return str(p)
     return None
+
+
+def _is_windows_store_python_stub(path_str: str | None) -> bool:
+    """Return True if path points to the Windows Store App Execution Alias stub that opens MS Store instead of Python."""
+    if not path_str:
+        return False
+    low = path_str.replace("/", "\\").lower()
+    return "\\microsoft\\windowsapps\\python" in low
+
+
+def _is_working_python_cmd(argv: list[str]) -> bool:
+    try:
+        proc = subprocess.run(
+            [*argv, "--version"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+        )
+        return proc.returncode == 0 and "python" in (proc.stdout + proc.stderr).lower()
+    except Exception:
+        return False
+
+
+def resolve_python_hook_runner(*, is_windows: bool | None = None) -> str:
+    """Resolve a working Python command prefix for hooks.json & agy-batch wrapper across macOS/Linux/Windows."""
+    win = (os.name == "nt") if is_windows is None else is_windows
+    if not win:
+        py3 = shutil.which("python3")
+        if py3:
+            return "python3"
+        py = shutil.which("python")
+        if py:
+            return "python"
+        return f'"{sys.executable}"'
+
+    # Windows: prefer real `python` or `python3` (excluding WindowsApps stubs), then `py -3`, then quoted sys.executable
+    for name in ("python", "python3"):
+        found = shutil.which(name)
+        if found and not _is_windows_store_python_stub(found) and _is_working_python_cmd([found]):
+            return f"{name} -X utf8"
+    py_launcher = shutil.which("py")
+    if py_launcher and _is_working_python_cmd([py_launcher, "-3"]):
+        return "py -3 -X utf8"
+    return f'"{sys.executable}" -X utf8'
 
 
 def inspect_environment(target_home: Path) -> dict:
@@ -92,20 +147,54 @@ def inspect_environment(target_home: Path) -> dict:
         except Exception:
             pass
 
+    appdata = Path(os.environ.get("APPDATA", str(target_home / "AppData" / "Roaming")))
+    local_appdata = Path(os.environ.get("LOCALAPPDATA", str(target_home / "AppData" / "Local")))
+    program_files = Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
+
     claude_bin = detect_cli(
         "claude",
         [
             target_home / ".local" / "bin" / "claude",
+            target_home / ".local" / "bin" / "claude.exe",
             Path("/opt/homebrew/bin/claude"),
             Path("/usr/local/bin/claude"),
-            target_home / "AppData" / "Local" / "Programs" / "claude" / "claude.exe",
+            local_appdata / "Programs" / "claude" / "claude.exe",
         ],
     )
-    pnpm_bin = detect_cli("pnpm", [Path("/opt/homebrew/bin/pnpm"), Path("/usr/local/bin/pnpm")])
-    uv_bin = detect_cli("uv", [target_home / ".local" / "bin" / "uv", Path("/opt/homebrew/bin/uv")])
-    node_bin = detect_cli("node", [Path("/opt/homebrew/bin/node"), Path("/usr/local/bin/node")])
+    pnpm_bin = detect_cli(
+        "pnpm",
+        [
+            Path("/opt/homebrew/bin/pnpm"),
+            Path("/usr/local/bin/pnpm"),
+            appdata / "npm" / "pnpm.cmd",
+            local_appdata / "pnpm" / "pnpm.exe",
+            local_appdata / "pnpm" / "pnpm.cmd",
+        ],
+    )
+    uv_bin = detect_cli(
+        "uv",
+        [
+            target_home / ".local" / "bin" / "uv",
+            target_home / ".local" / "bin" / "uv.exe",
+            target_home / ".cargo" / "bin" / "uv.exe",
+            Path("/opt/homebrew/bin/uv"),
+        ],
+    )
+    node_bin = detect_cli(
+        "node",
+        [
+            Path("/opt/homebrew/bin/node"),
+            Path("/usr/local/bin/node"),
+            program_files / "nodejs" / "node.exe",
+        ],
+    )
     python3_bin = shutil.which("python3")
+    if _is_windows_store_python_stub(python3_bin):
+        python3_bin = None
     python_bin = shutil.which("python")
+    if _is_windows_store_python_stub(python_bin):
+        python_bin = None
+    python_hook_runner = resolve_python_hook_runner()
 
     has_commercial_claude_api = False
     if os.environ.get("ANTHROPIC_API_KEY", "").strip():
@@ -161,6 +250,7 @@ def inspect_environment(target_home: Path) -> dict:
         "python_executable": sys.executable,
         "python3_in_path": python3_bin,
         "python_in_path": python_bin,
+        "python_hook_runner": python_hook_runner,
         "node": node_bin,
         "pnpm": pnpm_bin,
         "uv": uv_bin,
@@ -173,9 +263,9 @@ def inspect_environment(target_home: Path) -> dict:
         ),
         "gemini_decision_api_configured": has_gemini_decision_api,
         "human_gate_mode": (
-            "phase2_auto_allow + stage_a_ask_bridge (gemini-decision-1)"
+            "phase2_auto_allow (text + in-turn ask_question) + stop_selectable_hg_decision1 (gemini-decision-1)"
             if has_gemini_decision_api
-            else "phase2_fallback_force_ask (optional: set GEMINI_API_KEY in ~/.gemini/.env for auto-allow)"
+            else "phase2_fallback_force_ask + stop_selectable_hg_deterministic (optional: set GEMINI_API_KEY in ~/.gemini/.env for gemini-decision-1)"
         ),
         "trusted_project_policies_configured": trusted_policy_enabled_count > 0,
         "phase15_project_policy_mode": (
@@ -204,7 +294,7 @@ def load_or_init_baseline(baseline_root: Path, target_home: Path) -> dict:
         "updated_at": datetime.now().isoformat(timespec="seconds"),
         "target_home": str(target_home),
         "preexisting_top_dirs": [
-            d for d in (".gemini", ".agent", ".claude") if (target_home / d).exists()
+            d for d in (".gemini", ".agent", ".claude", ".local") if (target_home / d).exists()
         ],
         "preexisting_items": [],
         "created_items": [],
@@ -291,9 +381,11 @@ def patch_installed_paths(gemini_dir: Path, target_home: Path, env_info: dict, d
                 md.write_text(updated, encoding="utf-8")
 
     hooks_json = gemini_dir / "config" / "plugins" / "agy-harness" / "hooks.json"
-    if hooks_json.is_file() and not env_info["python3_in_path"] and env_info["python_in_path"]:
-        txt = hooks_json.read_text(encoding="utf-8")
-        hooks_json.write_text(txt.replace("python3 ./scripts/", "python ./scripts/"), encoding="utf-8")
+    hook_runner = str(env_info.get("python_hook_runner") or "python3")
+    if hooks_json.is_file() and hook_runner != "python3":
+        hooks_data = json.loads(hooks_json.read_text(encoding="utf-8"))
+        _rewrite_hook_commands(hooks_data, "python3 ./scripts/", f"{hook_runner} ./scripts/")
+        hooks_json.write_text(json.dumps(hooks_data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
     for py_script in gemini_dir.rglob("*.py"):
         make_executable(py_script)
@@ -301,6 +393,40 @@ def patch_installed_paths(gemini_dir: Path, target_home: Path, env_info: dict, d
         make_executable(mjs_script)
     setup_js = target_home / ".agent" / "antigravity-project-setup" / "setup.js"
     make_executable(setup_js)
+
+
+def _rewrite_hook_commands(obj: object, old_prefix: str, new_prefix: str) -> None:
+    if isinstance(obj, dict):
+        cmd = obj.get("command")
+        if isinstance(cmd, str) and cmd.startswith(old_prefix):
+            obj["command"] = new_prefix + cmd[len(old_prefix) :]
+        for v in obj.values():
+            _rewrite_hook_commands(v, old_prefix, new_prefix)
+    elif isinstance(obj, list):
+        for item in obj:
+            _rewrite_hook_commands(item, old_prefix, new_prefix)
+
+
+def install_agy_batch_wrapper(gemini_dir: Path, target_home: Path, env_info: dict, dry_run: bool) -> str:
+    src_py = gemini_dir / "config" / "plugins" / "agy-harness" / "scripts" / "agy_batch.py"
+    bin_dir = target_home / ".local" / "bin"
+    wrapper_name = "agy-batch.cmd" if os.name == "nt" else "agy-batch"
+    dst = bin_dir / wrapper_name
+    if dry_run:
+        return f"would install {dst} -> {src_py}"
+    if not src_py.is_file():
+        return "skipped (agy_batch.py not found)"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    if dst.exists() or dst.is_symlink():
+        dst.unlink()
+    if os.name == "nt":
+        runner = str(env_info.get("python_hook_runner") or f'"{sys.executable}" -X utf8').replace("%", "%%")
+        # Pure-ASCII relative path from %USERPROFILE%\.local\bin\agy-batch.cmd avoids cp932 corruption on non-ASCII usernames
+        rel_py = r"%~dp0..\..\.gemini\config\plugins\agy-harness\scripts\agy_batch.py"
+        dst.write_text(f'@echo off\r\n{runner} "{rel_py}" %*\r\n', encoding="utf-8")
+    else:
+        os.symlink(src_py.resolve(), dst)
+    return f"installed {dst}"
 
 
 def install_process_gate(gemini_dir: Path, dry_run: bool) -> str:
@@ -369,6 +495,9 @@ def main() -> int:
     managed_targets.extend(gemini_dir / "config" / "skills" / s for s in SKILLS)
     managed_targets.extend(gemini_dir / "commands" / c for c in COMMANDS)
     managed_targets.extend(gemini_dir / "config" / t for t in CONFIG_TEMPLATES)
+
+    agy_batch_wrapper_path = target_home / ".local" / "bin" / ("agy-batch.cmd" if os.name == "nt" else "agy-batch")
+    managed_targets.append(agy_batch_wrapper_path)
 
     want_process_gate = not args.without_process_gate
     enable_process_gate = bool(want_process_gate and env_info["node"])
@@ -448,8 +577,10 @@ def main() -> int:
         )
         claude_skill_status = f"installed to {target_home / '.claude' / 'skills' / 'grilling'}"
 
-    # 6. Patch target-home paths & permissions
+    # 6. Patch target-home paths, hook runner & permissions, and install agy-batch CLI wrapper
     patch_installed_paths(gemini_dir, target_home, env_info, args.dry_run)
+    agy_batch_status = install_agy_batch_wrapper(gemini_dir, target_home, env_info, args.dry_run)
+    installed_files += 1
 
     # 7. Persist baseline manifest
     manifest["updated_at"] = datetime.now().isoformat(timespec="seconds")
@@ -470,6 +601,7 @@ def main() -> int:
         "config_templates_installed": CONFIG_TEMPLATES,
         "project_bootstrapper_installed": not args.skip_project_bootstrapper,
         "process_review_gate": process_gate_status,
+        "agy_batch_cli": agy_batch_status,
         "claude_code_skills": claude_skill_status,
         "backup_dir": str(baseline_root),
         "backed_up_count": len(manifest["preexisting_items"]),

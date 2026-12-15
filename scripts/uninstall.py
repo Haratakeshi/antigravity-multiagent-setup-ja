@@ -12,6 +12,13 @@ import shutil
 import sys
 from pathlib import Path
 
+for _stream in (sys.stdin, sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure"):
+        try:
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
 from install import BASELINE_DIR_NAME, COMMANDS, CONFIG_TEMPLATES, PLUGINS, SKILLS
 
 
@@ -56,7 +63,7 @@ def main() -> int:
 
     if manifest_file.is_file():
         manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
-        keep_top_dirs = set(manifest.get("preexisting_top_dirs", [".gemini", ".agent", ".claude"]))
+        keep_top_dirs = set(manifest.get("preexisting_top_dirs", [".gemini", ".agent", ".claude", ".local"]))
 
         # 1. Remove newly created items
         for rel in manifest.get("created_items", []):
@@ -85,7 +92,7 @@ def main() -> int:
         if not args.dry_run:
             remove_path(baseline_dir)
             prune_empty_parents(baseline_dir, target_home, keep_top_dirs)
-            for top_name in (".gemini", ".agent", ".claude"):
+            for top_name in (".gemini", ".agent", ".claude", ".local"):
                 top_dir = target_home / top_name
                 if top_name not in keep_top_dirs and top_dir.is_dir() and not any(top_dir.iterdir()):
                     top_dir.rmdir()
@@ -96,9 +103,13 @@ def main() -> int:
             + [gemini_dir / "config" / "skills" / s for s in SKILLS]
             + [gemini_dir / "commands" / c for c in COMMANDS]
             + [gemini_dir / "config" / t for t in CONFIG_TEMPLATES]
+            + [
+                target_home / ".local" / "bin" / "agy-batch",
+                target_home / ".local" / "bin" / "agy-batch.cmd",
+            ]
         )
         for t in fallback_targets:
-            if t.exists():
+            if t.exists() or t.is_symlink():
                 removed.append(t.relative_to(target_home).as_posix())
                 if not args.dry_run:
                     remove_path(t)

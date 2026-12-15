@@ -9,12 +9,12 @@ description: Multi-axis orthogonal investigation skill.
 
 ```mermaid
 graph TD
-    A["調査要求"] --> B["Phase 1: 内外両面観測 Dual-Horizon Scan"]
-    B --> C["Phase 2: 直交軸の分解 Orthogonal Decomposition"]
-    C --> D["Phase 3: 並行多角探索 Parallel Investigation"]
-    D --> E["Phase 4: リフレーミング検知 & 反証チェック Reframing & Falsification"]
-    E -- "安堵感を検知したら対立仮説を立案" --> D
-    E -- "全軸の検証完了" --> F["Phase 5: 統合と差分照合 Synthesis"]
+    A[調査要求] --> B[Phase 1: 内外両面観測 Dual-Horizon Scan]
+    B --> C[Phase 2: 直交軸の分解 Orthogonal Decomposition]
+    C --> D[Phase 3: 並行多角探索 Parallel Investigation]
+    D --> E[Phase 4: リフレーミング検知 & 反証チェック Reframing & Falsification]
+    E -- 安堵感を検知したら対立仮説を立案 --> D
+    E -- 全軸の検証完了 --> F[Phase 5: 統合と差分照合 Synthesis]
 ```
 
 ---
@@ -42,8 +42,8 @@ graph TD
 | **コード機能探索** | インターフェース・型定義 | コアロジック実装 | E2E/単体テスト・利用例 |
 
 ### Phase 3: 並行多角探索 (Parallel Investigation)
-定義した各直交軸に対し、独立した視点（必要に応じて `flash-investigator` サブエージェント等を展開）で証拠を収集します。
-- 軸ごとに `read_file` / `view_file`、`grep_search`、`search_web`、`run_command` を適切に使い分け、客観的証拠（file:line、URL、コマンドexit code）を取得します。
+定義した各直交軸に対し、独立した視点（必要に応じてサブエージェントを展開）で証拠を収集します。
+- 軸ごとに並列 `read_file`、`agy-batch {tree|search|outline|slice}`、`search_web`、`run_command` を適切に使い分け、客観的証拠（file:line、URL、コマンドexit code）を取得します。
 
 ### Phase 4: リフレーミング検知 & 反証チェック (Reframing & Falsification)
 「これで辻褄が合った」「全て説明できた」という安堵感が生じた瞬間をトリガーとして、強制的に以下の自己問答を行います：

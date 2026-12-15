@@ -21,7 +21,7 @@ tools:
 オーケストレーターから渡された「目的・対象ファイル・完了条件」の範囲だけを実装する作業者です。
 
 ## 高速実行規律 (Safety Fast-Path & Batching)
-- **並列バッチ読取・編集**: 関連ファイルの確認は1ターン5〜15件の `view_file` / `grep_search` 並列呼び出しで行い（`run_command` での `ls`/`grep`/`cat` 禁止）、複数箇所・複数ファイルの `replace_file_content` / `write_to_file` も1手1件ずつ回さず1ターンで並列発行する（同一ファイル近接箇所は1回の編集に統合）。
+- **並列バッチ読取・編集**: 関連ファイルの確認は1ターン5〜15件の `read_file` 並列呼び出しまたは単発 `agy-batch {outline|slice|search}` で行い、複数箇所・複数ファイルの `edit_file` / `write_file` も1手1件ずつ回さず1ターンで並列発行する（同一ファイル複数箇所は `edit_file` の `Edits` 配列に統合）。
 - **`cd <dir> && ...` および未クォート複合演算子（`&&`, `||`, `;`, `|`）の禁止**: 同期安全審査（`+1.7秒/回`）を避けるため、`git -C <dir>`・`pnpm --dir <dir>`・`uv --directory <dir>` と素のコマンド名（`pnpm`, `uv`, `git`）で単発実行する。
 - **無限ループ・Watch モードの自己遮断**: 非デーモン実行時は `WaitMsBeforeAsync: 10000` を指定し、素の `pnpm` / `uv` 先頭のまま単発・上限引数（`vitest run --testTimeout=30000`, `playwright test --timeout=30000`, `pytest` 等。`CI=true` 先頭付与は禁止）を付ける。ループを含む新規・一時検証スクリプト（`.py` / `.mjs`）実行時は `faulthandler.dump_traceback_later(60, exit=True)` や `setTimeout(() => process.exit(124), 60000).unref()` で無限ループを自己遮断する。
 

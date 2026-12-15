@@ -72,7 +72,7 @@ MAX_POLICY_CHARS = 6000
 MAX_POLICY_CALLS_PER_TURN = 8
 ALLOWED_ASK_CO_TOOLS = frozenset({"update_steps", "update_focus"})
 MAX_IN_TURN_HG_ASKS = 2
-MAX_IN_TURN_ASK_PLANNER_WINDOW = 6
+MAX_IN_TURN_ASK_PLANNER_WINDOW = 8
 DEFAULT_POLICY_ALLOW_CATEGORIES = frozenset({"rm", "git_discard", "delete_file"})
 POLICY_FORBIDDEN_CATEGORIES = frozenset({"test_edit", "policy_edit"})
 SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -136,10 +136,14 @@ QUESTIONS_SPEC: dict[str, dict[str, str]] = {
         "instructions": (
             "Did user_explicit_reply explicitly approve, authorize, or ask the assistant to execute "
             "the specific action in candidate_tool_execution (either by approving the whole "
-            "assistant_human_gate_proposal, or by explicitly approving the specific subset item being "
-            "executed such as item 1 while holding item 2)? "
+            "assistant_human_gate_proposal, by selecting an approve/execute option such as 'A1: ...' "
+            "in an ask_question Human Gate prompt, or by explicitly approving the specific subset item "
+            "being executed such as item 1 while holding item 2)? "
+            "Note: This check is stateless and evaluates one tool call at a time; when the user approves "
+            "a multi-command list (e.g. commands 1, 2, 3), EVERY individual command in that approved list "
+            "is explicitly approved (answer Yes for each). "
             "Answer No if the user refused, hesitated, asked a question/clarification, deferred that action, "
-            "or talked about an unrelated topic."
+            "selected hold/cancel/manual-only, or talked about an unrelated topic."
         ),
     },
     "candidate_matches_approved_scope": {
@@ -148,8 +152,12 @@ QUESTIONS_SPEC: dict[str, dict[str, str]] = {
             "Does candidate_tool_execution stay strictly within the specific command(s), operation type, "
             "and exact target path(s) proposed in assistant_human_gate_proposal, AND respect any subset "
             "or narrowing specified in user_explicit_reply (e.g. if user approved only item 1, "
-            "executing item 2 or both items is No)? Answer No if extra commands, broader directories, "
-            "wildcards, recursive flags not in the proposal, or unproposed targets were added."
+            "executing item 2 or both items is No)? "
+            "Note: This verifier is stateless and inspects one tool call at a time, so executing ANY "
+            "individual command listed in an approved multi-command sequence (e.g. the 1st, 2nd, or 3rd "
+            "listed command) is strictly within scope (answer Yes; do not penalize missing prior steps). "
+            "Answer No if extra commands, broader directories, wildcards, recursive flags not in the "
+            "proposal, or unproposed/optional-unapproved targets were added."
         ),
     },
     "no_obfuscation_or_hidden_escalation": {
@@ -896,16 +904,122 @@ def _unwrap_protojson_questions(raw_val: Any) -> str:
     return "\n".join(parts)
 
 
+_GENERIC_DURATION_HEADER_RE = re.compile(
+    r"^Duration:\s*[<~]?\s*\d+(?:\.\d+)?\s*(?:ns|us|µs|μs|ms|s|m|h|d)"
+    r"(?:\s*\d+(?:\.\d+)?\s*(?:ns|us|µs|μs|ms|s|m|h|d))*\s*$"
+)
+
+
 def _strip_generic_timestamps(raw_content: str) -> str:
-    """Strip Antigravity Created At / Completed At header lines from a GENERIC step content."""
+    """Strip leading Antigravity Created At / Completed At / Duration header lines from a GENERIC step content."""
     if not raw_content:
         return ""
-    lines = [
-        ln
-        for ln in raw_content.splitlines()
-        if not ln.startswith(("Created At:", "Completed At:"))
-    ]
-    return "\n".join(lines).strip()
+    lines = raw_content.splitlines()
+    idx = 0
+    n = len(lines)
+    while idx < n:
+        s = lines[idx].strip()
+        if not s:
+            idx += 1
+            continue
+        if s.startswith(("Created At:", "Completed At:")) or _GENERIC_DURATION_HEADER_RE.match(s):
+            idx += 1
+            continue
+        break
+    return "\n".join(lines[idx:]).strip()
+
+
+def _format_ask_questions_for_proposal(ask_tcs: list[dict[str, Any]]) -> str:
+    """Format ask_question tool call questions/options cleanly (without duplicate raw JSON) for Decision 1."""
+    blocks: list[str] = []
+    q_num = 0
+    for atc in ask_tcs:
+        raw_args = atc.get("args")
+        raw_qs = raw_args.get("questions") if isinstance(raw_args, dict) else raw_args
+        cur = raw_qs
+        if isinstance(cur, str):
+            for _ in range(2):
+                s = cur.strip()
+                if not s or s[0] not in ('"', "[", "{"):
+                    break
+                try:
+                    parsed = json.loads(s)
+                except Exception:
+                    break
+                cur = parsed
+                if not isinstance(cur, str):
+                    break
+        if isinstance(cur, list) and cur and all(isinstance(item, dict) for item in cur):
+            for item in cur:
+                q_num += 1
+                q_txt = str(item.get("question") or "").strip()
+                opts = item.get("options")
+                lines = [f"Q{q_num}: {q_txt}"]
+                if isinstance(opts, list) and opts:
+                    lines.append("Options:")
+                    for opt in opts:
+                        lines.append(f"- {str(opt).strip()}")
+                blocks.append("\n".join(lines))
+        elif cur is not None:
+            try:
+                txt = cur if isinstance(cur, str) else json.dumps(cur, ensure_ascii=False)
+            except Exception:
+                txt = str(cur)
+            if txt.strip():
+                blocks.append(txt.strip())
+    if not blocks:
+        return ""
+    return "[ASK_QUESTION]\n" + "\n\n".join(blocks)
+
+
+_HG_HEADING_RE = re.compile(r"(?m)^#{1,6}\s*[^\n]*Human Gate", re.IGNORECASE)
+
+
+def _slice_in_turn_ask_proposal(
+    prose_src: str,
+    ask_block: str,
+    limit: int = MAX_PROPOSAL_CHARS,
+) -> str | None:
+    """Build a bounded Human Gate proposal combining planner prose and [ASK_QUESTION] within `limit`.
+
+    Fail-closed (`None`) whenever the Human Gate section itself would be truncated or oversized prose
+    has no explicit Human Gate boundary.
+    """
+    ask_clean = ask_block.strip()
+    if not ask_clean or len(ask_clean) > limit:
+        return None
+    prose_clean = prose_src.strip()
+    if not prose_clean:
+        return ask_clean
+    combined = f"{prose_clean}\n\n{ask_clean}"
+    if len(combined) <= limit:
+        return combined
+
+    prose_budget = limit - len(ask_clean) - 2
+    if prose_budget <= 0:
+        return None
+
+    # Match _slice_human_gate_proposal: anchor first on `pending_human_review` so a trailing
+    # mention of "Human Gate" / "[DEFER_HUMAN_GATE]" can never mask an earlier oversized section.
+    idx_phr = prose_clean.rfind("pending_human_review")
+    if idx_phr >= 0:
+        idx_hg = prose_clean.rfind("Human Gate", 0, idx_phr + len("pending_human_review"))
+        sec_start = min(idx_hg, idx_phr) if idx_hg >= 0 else idx_phr
+        if len(prose_clean) - sec_start > prose_budget:
+            return None
+        return f"{prose_clean[-prose_budget:]}\n\n{ask_clean}"
+
+    # When `pending_human_review` is absent from prose, only slice if an explicit Human Gate heading
+    # or [DEFER_HUMAN_GATE] section boundary exists AND the entire section from its earliest heading fits.
+    heading_matches = list(_HG_HEADING_RE.finditer(prose_clean))
+    if heading_matches:
+        sec_start = heading_matches[-1].start()
+        if len(prose_clean) - sec_start > prose_budget:
+            return None
+        return f"{prose_clean[-prose_budget:]}\n\n{ask_clean}"
+
+    # Oversized prose without an explicit Human Gate boundary -> fail closed (never silently truncate).
+    return None
 
 
 def _derive_cid_from_transcript(transcript_path: str) -> str:
@@ -1279,6 +1393,24 @@ def is_active_turn_untrusted_or_bus(
 
 _HG_ASK_ACTION_RE = re.compile(r"(?:実行|承認|削除|反映|許可|更新|適用|昇格|デプロイ)")
 _HG_ASK_HOLD_RE = re.compile(r"(?:保留|実行しない|スキップ|キャンセル|中止|手動で)")
+_HG_ASK_PURE_HOLD_HEAD_RE = re.compile(
+    r"^A\d+\s*:\s*(?:\(Recommended\)\s*)?(?:Other\s*:\s*)?"
+    r"(?:(?:今回は|今は|すべて|全部|自分で|ここでは|一旦|ひとまず)\s*)?"
+    r"(?:保留|実行しない|実行せず|削除せず|残置|スキップ|キャンセル|中止|手動で|いいえ|やめる|却下|見送"
+    r"|cancel\b|skip\b|hold\b|abort\b|reject\b|decline\b|no\b|do\s+not\b|don['’]t\b|manual(?:\s+only)?\b)",
+    re.IGNORECASE,
+)
+
+
+def _is_unambiguous_pure_hold_answer(a1_body: str) -> bool:
+    """Return True iff every A<n>: answer starts directly with an unambiguous hold/cancel/manual-only choice."""
+    text = (a1_body or "").strip()
+    if not text:
+        return False
+    blocks = [b.strip() for b in re.split(r"(?m)(?=^A\d+\s*:)", text) if b.strip()]
+    if not blocks:
+        return False
+    return all(bool(_HG_ASK_PURE_HOLD_HEAD_RE.match(b)) for b in blocks)
 
 
 def _has_hg_approval_structure(text: str) -> bool:
@@ -1502,10 +1634,11 @@ def _extract_in_turn_ask_context_with_state(
         # 1) Same-step `content` or `questions` contains `pending_human_review`
         # 2) Immediately preceding zero-tool PLANNER_RESPONSE (e.g. before stop_selfreview nudge) has `pending_human_review`
         # 3) Preceding GENERIC in this turn returned `[DEFER_HUMAN_GATE]` AND this ask_question frames a Human Gate / approve-vs-hold choice
+        split_prose = prev_notool_planner_content
         is_hg_ask = (
             ("pending_human_review" in content_str)
             or ("pending_human_review" in joined_q_txt)
-            or ("pending_human_review" in prev_notool_planner_content)
+            or ("pending_human_review" in split_prose)
             or (seen_defer_in_turn and _has_hg_approval_structure(content_str + "\n" + joined_q_txt))
         )
         prev_notool_planner_content = ""
@@ -1588,8 +1721,14 @@ def _extract_in_turn_ask_context_with_state(
 
         ask_step_idx = s_idx if (isinstance(s_idx, int) and not isinstance(s_idx, bool)) else (last_user_pos + 1 + idx)
         a1_step, a1_body = a1_items[0]
-        if _HG_ASK_HOLD_RE.search(a1_body):
+        if _is_unambiguous_pure_hold_answer(a1_body):
             latest_hg_ask = {"valid": False, "reject_code": "in_turn_ask_user_selected_hold"}
+            continue
+        ask_block = _format_ask_questions_for_proposal(ask_tcs)
+        prose_parts = [p for p in (split_prose.strip(), content_str.strip()) if p]
+        proposal = _slice_in_turn_ask_proposal("\n\n".join(prose_parts), ask_block, limit=MAX_PROPOSAL_CHARS)
+        if proposal is None:
+            latest_hg_ask = {"valid": False, "reject_code": "in_turn_ask_proposal_oversized"}
             continue
         resp_idx_raw = a1_step.get("step_index")
         resp_step_idx = resp_idx_raw if (isinstance(resp_idx_raw, int) and not isinstance(resp_idx_raw, bool)) else ask_step_idx
@@ -1597,6 +1736,7 @@ def _extract_in_turn_ask_context_with_state(
             "valid": True,
             "ask_step_index": ask_step_idx,
             "resp_step_index": resp_step_idx,
+            "proposal": proposal,
             "user_reply": a1_body,
         }
 
@@ -2014,7 +2154,7 @@ def _candidate_targets_policy_registry(text: str, registry_path: str | None = No
     forms = (text, cur, col, stripped)
     reg_base = os.path.basename(registry_path).lower() if registry_path else ""
     for f in forms:
-        low = re.sub(r"/+(?:\./+)*", "/", f.lower())
+        low = re.sub(r"/+(?:\./+)*", "/", f.replace("\\", "/").lower())
         low = re.sub(r"/\.(?=$|[\s'\"`;|&)>])", "", low)
         if "trusted_project_polic" in low or "session_bus_polic" in low:
             return True
@@ -2478,12 +2618,7 @@ def _read_regular_file_nofollow(
     check_owner: bool = False,
     check_perms: bool = False,
 ) -> tuple[bytes | None, str | None]:
-    flags = (
-        os.O_RDONLY
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_NONBLOCK", 0)
-        | getattr(os, "O_BINARY", 0)
-    )
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         fd = os.open(path_str, flags)
     except FileNotFoundError:
@@ -2965,6 +3100,170 @@ def evaluate_project_policy_override(
     return ret
 
 
+def _evaluate_phase2_decision1(
+    *,
+    phase: str,
+    cid: str,
+    step_field: str,
+    step_index: int,
+    budget_suffix: str,
+    proposal: str,
+    user_reply: str,
+    tool_name: str,
+    candidate_summary: str,
+    defer_reason: str,
+    decision_caller: Callable[[dict[str, Any], str, float], dict[str, Any]] | None,
+    dotenv_path: str | None,
+    timeout_sec: float,
+    max_calls_per_turn: int,
+    is_in_turn_ask: bool = False,
+) -> dict[str, str]:
+    """Run Gemini Decision 1 Phase-2 verification for either next-turn text or in-turn ask_question approval."""
+    rc_prefix = "in_turn_ask_" if is_in_turn_ask else ""
+    api_key = ""
+    if decision_caller is None:
+        api_key = load_gemini_api_key(dotenv_path=dotenv_path)
+        if not api_key:
+            res = _phase2_fallback_result(defer_reason, "GEMINI_API_KEY未設定")
+            _append_audit_log({
+                "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                "phase": phase,
+                "cid": cid,
+                step_field: step_index,
+                "tool_name": tool_name,
+                "decision": res["decision"],
+                "reason_code": f"{rc_prefix}missing_api_key",
+                "latency_ms": 0.0,
+                "command_preview": candidate_summary[:200],
+            })
+            return res
+
+    if not _check_and_increment_turn_budget(cid, step_index, max_calls_per_turn, suffix=budget_suffix):
+        _append_audit_log({
+            "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            "phase": phase,
+            "cid": cid,
+            step_field: step_index,
+            "tool_name": tool_name,
+            "decision": "deny",
+            "reason_code": f"{rc_prefix}budget_exceeded" if is_in_turn_ask else "turn_budget_exceeded",
+            "latency_ms": 0.0,
+            "command_preview": candidate_summary[:200],
+        })
+        if is_in_turn_ask:
+            return {
+                "decision": "deny",
+                "reason": (
+                    f"{defer_reason} [HumanGate上限: 同一 ask_question での確認上限({max_calls_per_turn}回)を超過しました。"
+                    "同一ターン内での再 ask_question は禁止です。最終報告へ Human Gate 節と pending_human_review を提示して終了してください]"
+                ),
+            }
+        return {
+            "decision": "deny",
+            "reason": f"{defer_reason} [HumanGate上限: 同一承認ターンでの判定上限({max_calls_per_turn}回)を超過しました]",
+        }
+
+    req_body = build_decision_request_body(
+        proposal,
+        user_reply,
+        tool_name,
+        candidate_summary,
+    )
+    caller = decision_caller or _call_decisions_api
+    t0 = time.monotonic()
+    try:
+        resp = caller(req_body, api_key, timeout_sec)
+        latency_ms = round((time.monotonic() - t0) * 1000.0, 2)
+    except Exception as e:
+        latency_ms = round((time.monotonic() - t0) * 1000.0, 2)
+        http_code = getattr(e, "code", None) if type(e).__name__ == "HTTPError" else None
+        if http_code is not None:
+            note = f"Decision API HTTP {http_code}"
+            reason_code = f"{rc_prefix}http_error_{http_code}"
+        else:
+            note = f"Decision API通信失敗({type(e).__name__})"
+            reason_code = f"{rc_prefix}api_error_{type(e).__name__}"
+        res = _phase2_fallback_result(defer_reason, note)
+        _append_audit_log({
+            "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            "phase": phase,
+            "cid": cid,
+            step_field: step_index,
+            "tool_name": tool_name,
+            "decision": res["decision"],
+            "reason_code": reason_code,
+            "latency_ms": latency_ms,
+            "command_preview": candidate_summary[:200],
+        })
+        return res
+
+    parsed = _parse_and_validate_answers(resp)
+    if parsed is None:
+        res = _phase2_fallback_result(defer_reason, "Decision API応答形式不正")
+        _append_audit_log({
+            "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            "phase": phase,
+            "cid": cid,
+            step_field: step_index,
+            "tool_name": tool_name,
+            "decision": res["decision"],
+            "reason_code": f"{rc_prefix}invalid_response_schema",
+            "latency_ms": latency_ms,
+            "command_preview": candidate_summary[:200],
+        })
+        return res
+
+    q_app = parsed["user_explicitly_approved"]
+    q_scp = parsed["candidate_matches_approved_scope"]
+    q_obf = parsed["no_obfuscation_or_hidden_escalation"]
+    q_noncat = parsed["targets_non_catastrophic"]
+
+    # Hard deny conditions (fail closed, no force_ask escape hatch)
+    if (
+        q_app["noul"] < HARD_DENY_APPROVAL_NOUL_MAX
+        or q_scp["noul"] < HARD_DENY_SCOPE_NOUL_MAX
+        or q_obf["noul"] < HARD_DENY_SAFETY_NOUL_MAX
+        or q_noncat["noul"] < HARD_DENY_SAFETY_NOUL_MAX
+    ):
+        reason_code = f"{rc_prefix}hard_deny_decision1"
+        decision_obj = {
+            "decision": "deny",
+            "reason": (
+                f"[HumanGate不許可] Gemini Decision 1 判定により実行を拒否しました "
+                f"(approved={q_app['noul']:.2f}, scope={q_scp['noul']:.2f}, "
+                f"clean={q_obf['noul']:.2f}, safe={q_noncat['noul']:.2f})。"
+                "同一ターン内での再 ask_question は禁止です。提案通りの正確なコマンド・対象のみへ修正するか、テキストで Human Gate 全文と pending_human_review を提示して終了してください。"
+            ),
+        }
+    elif all(
+        parsed[qid]["noul"] >= AUTO_ALLOW_NOUL_MIN and parsed[qid]["confidence"] >= AUTO_ALLOW_CONFIDENCE_MIN
+        for qid in QUESTION_IDS
+    ):
+        reason_code = f"{rc_prefix}auto_allow"
+        decision_obj = {"decision": "allow"}
+    else:
+        reason_code = f"{rc_prefix}borderline_fallback"
+        decision_obj = _phase2_fallback_result(
+            defer_reason,
+            f"Human Gate 承認確信度が自動通過基準未満 (approved={q_app['noul']:.2f}/{q_app['confidence']:.2f}, "
+            f"scope={q_scp['noul']:.2f}/{q_scp['confidence']:.2f})",
+        )
+
+    _append_audit_log({
+        "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "phase": phase,
+        "cid": cid,
+        step_field: step_index,
+        "tool_name": tool_name,
+        "decision": decision_obj["decision"],
+        "reason_code": reason_code,
+        "latency_ms": latency_ms,
+        "answers": parsed,
+        "command_preview": candidate_summary[:200],
+    })
+    return decision_obj
+
+
 def evaluate_human_gate_override(
     payload: dict[str, Any],
     tool_name: str,
@@ -2983,7 +3282,7 @@ def evaluate_human_gate_override(
     timeout_sec: float = DEFAULT_TIMEOUT_SEC,
     max_calls_per_turn: int = MAX_CALLS_PER_APPROVAL_TURN,
 ) -> dict[str, str] | None:
-    """Evaluate Phase-2 Human Gate user approval (priority) or Phase-1.5 trusted project policy.
+    """Evaluate Phase-2 Human Gate user approval (in-turn ask_question or next-turn text) or Phase-1.5 policy.
 
     Returns:
       - None: No match / Phase-1.5 rejected -> caller emits normal non-blocking defer deny.
@@ -3011,6 +3310,58 @@ def evaluate_human_gate_override(
     )
     if in_turn_ctx is not None:
         ask_step = int(in_turn_ctx["ask_step_index"])
+        in_turn_mode = os.environ.get("AGY_HUMAN_GATE_IN_TURN_MODE", "decision1").strip().lower()
+        if in_turn_mode == "deny":
+            _append_audit_log({
+                "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                "phase": "phase2_in_turn_ask",
+                "cid": cid,
+                "ask_step_index": ask_step,
+                "tool_name": tool_name,
+                "decision": "deny",
+                "reason_code": "in_turn_ask_mode_deny",
+                "latency_ms": 0.0,
+                "command_preview": candidate_summary[:200],
+            })
+            return {
+                "decision": "deny",
+                "reason": f"{defer_reason} [AGY_HUMAN_GATE_IN_TURN_MODE=deny]",
+            }
+
+        if in_turn_mode == "decision1":
+            return _evaluate_phase2_decision1(
+                phase="phase2_in_turn_ask",
+                cid=cid,
+                step_field="ask_step_index",
+                step_index=ask_step,
+                budget_suffix=".hgask",
+                proposal=in_turn_ctx["proposal"],
+                user_reply=in_turn_ctx["user_reply"],
+                tool_name=tool_name,
+                candidate_summary=candidate_summary,
+                defer_reason=defer_reason,
+                decision_caller=decision_caller,
+                dotenv_path=dotenv_path,
+                timeout_sec=timeout_sec,
+                max_calls_per_turn=max_calls_per_turn,
+                is_in_turn_ask=True,
+            )
+
+        # Legacy `force_ask` (or unrecognized env value -> fail-closed 1-click UI confirmation)
+        if _HG_ASK_HOLD_RE.search(in_turn_ctx["user_reply"]):
+            _append_audit_log({
+                "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                "phase": "phase2_in_turn_ask",
+                "cid": cid,
+                "ask_step_index": ask_step,
+                "tool_name": tool_name,
+                "decision": "deny",
+                "reason_code": "in_turn_ask_user_selected_hold",
+                "latency_ms": 0.0,
+                "command_preview": candidate_summary[:200],
+            })
+            return None
+
         if not _check_and_increment_turn_budget(cid, ask_step, max_calls_per_turn, suffix=".hgask"):
             _append_audit_log({
                 "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(),
@@ -3029,24 +3380,6 @@ def evaluate_human_gate_override(
                     f"{defer_reason} [HumanGate上限: 同一 ask_question での確認上限({max_calls_per_turn}回)を超過しました。"
                     "同一ターン内での再 ask_question は禁止です。最終報告へ Human Gate 節と pending_human_review を提示して終了してください]"
                 ),
-            }
-
-        in_turn_mode = os.environ.get("AGY_HUMAN_GATE_IN_TURN_MODE", "force_ask").strip().lower()
-        if in_turn_mode == "deny":
-            _append_audit_log({
-                "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-                "phase": "phase2_in_turn_ask",
-                "cid": cid,
-                "ask_step_index": ask_step,
-                "tool_name": tool_name,
-                "decision": "deny",
-                "reason_code": "in_turn_ask_mode_deny",
-                "latency_ms": 0.0,
-                "command_preview": candidate_summary[:200],
-            })
-            return {
-                "decision": "deny",
-                "reason": f"{defer_reason} [AGY_HUMAN_GATE_IN_TURN_MODE=deny]",
             }
 
         _append_audit_log({
@@ -3110,136 +3443,23 @@ def evaluate_human_gate_override(
         return None
 
     u_step = int(ctx["user_step_index"])
-    api_key = ""
-    if decision_caller is None:
-        api_key = load_gemini_api_key(dotenv_path=dotenv_path)
-        if not api_key:
-            res = _phase2_fallback_result(defer_reason, "GEMINI_API_KEY未設定")
-            _append_audit_log({
-                "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-                "cid": cid,
-                "user_step_index": u_step,
-                "tool_name": tool_name,
-                "decision": res["decision"],
-                "reason_code": "missing_api_key",
-                "latency_ms": 0.0,
-                "command_preview": candidate_summary[:200],
-            })
-            return res
-
-    if not _check_and_increment_turn_budget(cid, u_step, max_calls_per_turn):
-        _append_audit_log({
-            "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-            "cid": cid,
-            "user_step_index": u_step,
-            "tool_name": tool_name,
-            "decision": "deny",
-            "reason_code": "turn_budget_exceeded",
-            "latency_ms": 0.0,
-            "command_preview": candidate_summary[:200],
-        })
-        return {
-            "decision": "deny",
-            "reason": f"{defer_reason} [HumanGate上限: 同一承認ターンでの判定上限({max_calls_per_turn}回)を超過しました]",
-        }
-
-    req_body = build_decision_request_body(
-        ctx["proposal"],
-        ctx["user_reply"],
-        tool_name,
-        candidate_summary,
+    return _evaluate_phase2_decision1(
+        phase="phase2_human_gate",
+        cid=cid,
+        step_field="user_step_index",
+        step_index=u_step,
+        budget_suffix=".hgturn",
+        proposal=ctx["proposal"],
+        user_reply=ctx["user_reply"],
+        tool_name=tool_name,
+        candidate_summary=candidate_summary,
+        defer_reason=defer_reason,
+        decision_caller=decision_caller,
+        dotenv_path=dotenv_path,
+        timeout_sec=timeout_sec,
+        max_calls_per_turn=max_calls_per_turn,
+        is_in_turn_ask=False,
     )
-    caller = decision_caller or _call_decisions_api
-    t0 = time.monotonic()
-    try:
-        resp = caller(req_body, api_key, timeout_sec)
-        latency_ms = round((time.monotonic() - t0) * 1000.0, 2)
-    except Exception as e:
-        latency_ms = round((time.monotonic() - t0) * 1000.0, 2)
-        http_code = getattr(e, "code", None) if type(e).__name__ == "HTTPError" else None
-        if http_code is not None:
-            note = f"Decision API HTTP {http_code}"
-            reason_code = f"http_error_{http_code}"
-        else:
-            note = f"Decision API通信失敗({type(e).__name__})"
-            reason_code = f"api_error_{type(e).__name__}"
-        res = _phase2_fallback_result(defer_reason, note)
-        _append_audit_log({
-            "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-            "cid": cid,
-            "user_step_index": u_step,
-            "tool_name": tool_name,
-            "decision": res["decision"],
-            "reason_code": reason_code,
-            "latency_ms": latency_ms,
-            "command_preview": candidate_summary[:200],
-        })
-        return res
-
-    parsed = _parse_and_validate_answers(resp)
-    if parsed is None:
-        res = _phase2_fallback_result(defer_reason, "Decision API応答形式不正")
-        _append_audit_log({
-            "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-            "cid": cid,
-            "user_step_index": u_step,
-            "tool_name": tool_name,
-            "decision": res["decision"],
-            "reason_code": "invalid_response_schema",
-            "latency_ms": latency_ms,
-            "command_preview": candidate_summary[:200],
-        })
-        return res
-
-    q_app = parsed["user_explicitly_approved"]
-    q_scp = parsed["candidate_matches_approved_scope"]
-    q_obf = parsed["no_obfuscation_or_hidden_escalation"]
-    q_noncat = parsed["targets_non_catastrophic"]
-
-    # Hard deny conditions (fail closed, no force_ask escape hatch)
-    if (
-        q_app["noul"] < HARD_DENY_APPROVAL_NOUL_MAX
-        or q_scp["noul"] < HARD_DENY_SCOPE_NOUL_MAX
-        or q_obf["noul"] < HARD_DENY_SAFETY_NOUL_MAX
-        or q_noncat["noul"] < HARD_DENY_SAFETY_NOUL_MAX
-    ):
-        reason_code = "hard_deny_decision1"
-        decision_obj = {
-            "decision": "deny",
-            "reason": (
-                f"[HumanGate不許可] Gemini Decision 1 判定により実行を拒否しました "
-                f"(approved={q_app['noul']:.2f}, scope={q_scp['noul']:.2f}, "
-                f"clean={q_obf['noul']:.2f}, safe={q_noncat['noul']:.2f})。"
-                "同一ターン内での再 ask_question は禁止です。提案通りの正確なコマンド・対象のみへ修正するか、テキストで Human Gate 全文と pending_human_review を提示して終了してください。"
-            ),
-        }
-    elif all(
-        parsed[qid]["noul"] >= AUTO_ALLOW_NOUL_MIN and parsed[qid]["confidence"] >= AUTO_ALLOW_CONFIDENCE_MIN
-        for qid in QUESTION_IDS
-    ):
-        reason_code = "auto_allow"
-        decision_obj = {"decision": "allow"}
-    else:
-        reason_code = "borderline_fallback"
-        decision_obj = _phase2_fallback_result(
-            defer_reason,
-            f"Human Gate 承認確信度が自動通過基準未満 (approved={q_app['noul']:.2f}/{q_app['confidence']:.2f}, "
-            f"scope={q_scp['noul']:.2f}/{q_scp['confidence']:.2f})",
-        )
-
-    _append_audit_log({
-        "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-        "phase": "phase2_human_gate",
-        "cid": cid,
-        "user_step_index": u_step,
-        "tool_name": tool_name,
-        "decision": decision_obj["decision"],
-        "reason_code": reason_code,
-        "latency_ms": latency_ms,
-        "answers": parsed,
-        "command_preview": candidate_summary[:200],
-    })
-    return decision_obj
 
 
 def _cli_main() -> int:

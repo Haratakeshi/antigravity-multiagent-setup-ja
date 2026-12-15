@@ -31,8 +31,8 @@ Antigravity を長期間使い込むほど、ルール・プラグイン・ス�
 - `PreInvocation` フックで毎ターン Python が起動し、レスポンス遅延が蓄積。
 - 死蔵した Sidecar や重複 `allow` 権限ルールが設定ファイルに滞留。
 
-### 実施した抜本リファクタリング（本リポジトリ v2.0 へ反映済み）
-1. **常駐ルールを 3本・合計 約 16KB へ約 75% 圧縮**: 憲法（`GEMINI.md`）、実装・安全規律（`agy-harness/rules/AGENTS.md`）、オーケストレーション規律（`claude-orchestrator-kit/rules/AGENTS.md`）のみ常駐。
+### 実施した抜本リファクタリング（本リポジトリ v2.0〜v2.1 へ反映済み）
+1. **常駐ルールを 3本・合計 約 17KB へ約 73% 圧縮**: 憲法（`GEMINI.md`）、実装・安全規律（`agy-harness/rules/AGENTS.md`）、オーケストレーション規律（`claude-orchestrator-kit/rules/AGENTS.md`）のみ常駐。
 2. **ドメイン規律の `trigger: model_decision` 化**: 監査規律（`audit-independence.md`）、多軸調査規律（`multi-axis-investigation.md`）、およびドメイン特化プラグインのルールはすべて YAML frontmatter に `trigger: model_decision` と適用条件 `description` を付けて条件発火へ移行。
 3. **専門 Subagent のオンデマンド移管**: 常駐 `agents/` にはコア4体のみ残し、専門レビュアー20体は `skills/multi-agent-opinion/references/reviewers/*.md` へ退避。必要時のみ `read_file` → `define_subagent`（または Swarm `brief` から `read_file`）で召喚。
 4. **`PreInvocation` → `SessionStart` 移行**: 日付 Grounding・GC・Split-Brain 検知を会話開始時 1 回へ集約。

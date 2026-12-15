@@ -14,6 +14,13 @@ import re
 import shlex
 import sys
 
+for _stream in (sys.stdin, sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure"):
+        try:
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
@@ -21,6 +28,7 @@ from _workspace_guard import (
     FORBIDDEN_TMP_CHARS,
     FORBIDDEN_WS_CHARS,
     SCRATCH_ROOT_RE,
+    is_abs_path,
     is_safe_scratch_target,
     is_safe_tmp_target,
     is_safe_workspace_target,
@@ -4483,7 +4491,7 @@ def _classify_safe_var_assignment(
                 return SafeVarInfo(kind="scratch_root", base_path=s_root, chain_only=False)
         elif _is_safe_scratch_target(s_root, s_rel):
             return SafeVarInfo(kind="scratch_subpath", base_path=val_str, chain_only=False)
-    if ws_roots and val_str.startswith("/") and not any(ch.isspace() for ch in val_str):
+    if ws_roots and is_abs_path(val_str) and not any(ch.isspace() for ch in val_str):
         trimmed = val_str.rstrip("/")
         trimmed_cmp = norm_cmp_path(trimmed)
         for raw_norm, real_norm in ws_roots:
@@ -5248,7 +5256,7 @@ def all_rm_invocations_are_safe(
                 elif ws_roots:
                     ws_base_real: str | None = None
                     rel_mk: str | None = None
-                    if a.value.startswith("/"):
+                    if is_abs_path(a.value):
                         m_ws = match_workspace_path(a.value, ws_roots)
                         if m_ws and validate_workspace_rel_subpath(
                             m_ws[0], m_ws[1], allow_glob=False, check_protected_anchors=False
@@ -5463,7 +5471,7 @@ def all_rm_invocations_are_safe(
                                     elif vi.kind in ("ws_root", "ws_subpath") and vi.ws_real:
                                         new_cwd = vi.base_path
                                         new_ws_real = vi.ws_real
-                    elif ws_roots and tv.startswith("/"):
+                    elif ws_roots and is_abs_path(tv):
                         trimmed_tv_cmp = norm_cmp_path(tv.rstrip("/"))
                         for raw_norm, real_norm in ws_roots:
                             if trimmed_tv_cmp == norm_cmp_path(raw_norm) or trimmed_tv_cmp == norm_cmp_path(real_norm):
@@ -5480,7 +5488,7 @@ def all_rm_invocations_are_safe(
                                 if os.path.isdir(cand_cwd) or norm_cmp_path(cand_cwd) in created_ws_dirs:
                                     new_cwd = cand_cwd
                                     new_ws_real = m_ws[0]
-                    elif prev_ws_real is not None and prev_cwd is not None and not cdpath_poisoned and not tv.startswith(("/", "~", "-", "$")):
+                    elif prev_ws_real is not None and prev_cwd is not None and not cdpath_poisoned and not is_abs_path(tv) and not tv.startswith(("~", "-", "$")):
                         if tv in (".", "./"):
                             new_cwd = prev_cwd
                             new_ws_real = prev_ws_real

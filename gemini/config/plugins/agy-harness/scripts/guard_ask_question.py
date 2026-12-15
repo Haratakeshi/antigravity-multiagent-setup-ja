@@ -16,6 +16,13 @@ import re
 import sys
 from pathlib import Path
 
+for _stream in (sys.stdin, sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure"):
+        try:
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
 DEFAULT_SESSION_BUS_DELIVERIES_PATH = os.path.expanduser("~/.local/state/session-bus/deliveries.jsonl")
 MAX_SESSION_BUS_DELIVERIES_TAIL_BYTES = 512 * 1024
 

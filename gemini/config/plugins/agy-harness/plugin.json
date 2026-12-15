@@ -1,18 +1,10 @@
 {
   "name": "agy-harness",
-  "displayName": "AGY Harness",
-  "version": "2.0.0",
-  "description": "Implementation & safety discipline (§4-§11) plus 6 mechanical lifecycle hooks: workspace/worktree-aware rm guard, Phase-1.5 trusted project policies & Phase-2/Stage-A Gemini Decision 1 Human Gate, ask-question-guard, SessionStart grounding & Split-Brain detection, test-integrity guard, trust-boundary guard, and smart completion gate.",
+  "displayName": "Antigravity Harness & Batch Context",
+  "version": "2.1.0",
+  "description": "Implementation & safety discipline (§4-§11), 6 cross-platform lifecycle hooks (forced ask_question via gemini-decision-1, Phase-1.5/2 Human Gate, ask-question-guard, Split-Brain detection), and token-saving agy-batch CLI.",
   "author": {
     "name": "Haratakeshi",
     "url": "https://github.com/Haratakeshi"
-  },
-  "repository": "https://github.com/Haratakeshi/antigravity-multiagent-setup-ja",
-  "license": "MIT",
-  "keywords": ["harness", "hooks", "safety", "tdd", "supply-chain", "human-gate", "antigravity"],
-  "suggestedPrompts": [
-    "Run second-opinion-lite on my current git diff",
-    "Verify current workspace files follow package-supply-chain and §4.8 staging rules",
-    "Explain why a command was deferred to Human Gate"
-  ]
+  }
 }

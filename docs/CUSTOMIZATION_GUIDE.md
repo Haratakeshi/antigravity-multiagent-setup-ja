@@ -22,13 +22,13 @@ Anthropic の個人向け利用規約（Consumer Terms of Service）では、個
 
 ---
 
-## 2. Human Gate（Phase-1.5 事前承認 / Stage A `ask_question` 橋渡し / Phase-2 自動通過）の設定
+## 2. Human Gate（Phase-1.5 事前承認 / Phase-2 `ask_question`・文字承認自動通過 / Stop 強制 `ask_question` 確率検知）の設定
 
-`agy-harness` v2.0 の Human Gate は3段階で動作します：
+`agy-harness` v2.1 の Human Gate は4つの仕組みで動作します：
 
 1. **Phase-1（通常時）**: ワークスペース外・保護対象・`git branch -D` 等の要注意操作を UI 確認で即停止させず、非ブロッキング `deny`（`[DEFER_HUMAN_GATE]`）でスキップ → 残りの作業・検証・出口監査を完遂 → ターン末尾の「Human Gate（手動確認・実行依頼）」（`pending_human_review`）へ集約提示し、対話メインでは1回だけ `ask_question` を出します。
-2. **Stage A（同一ターン `ask_question` 橋渡し）**: `ask_question` でユーザーが実行を選択した直後にエージェントが再実行すると、フックが **`force_ask`**（UI の1クリック許可ボタン）へ自動変換して安全に橋渡しします（無効化・挙動変更は `AGY_HUMAN_GATE_IN_TURN_MODE`）。
-3. **Phase-2（次ターン文字承認 — `gemini-decision-1`）**: ユーザーが次ターンで承認返信した場合、`GEMINI_API_KEY` が設定されていれば **`gemini-decision-1`**（4問 `noul`・出力トークン 0・約 300〜500 ms）で承認・スコープ一致・非難読化・非壊滅的を判定して自動 `allow`（キー未設定時は `force_ask` フォールバック；完全 `deny` にしたい場合は `AGY_HUMAN_GATE_FALLBACK=deny`）。
+2. **Stop Hook 強制 `ask_question` × `gemini-decision-1` 3バンド確率検知（`stop_selfreview.py`）**: 対話セッションで選択可能項目のみの `pending_human_review` をテキスト出力のみで終了しようとした場合、`gemini-decision-1`（直交 3 問 `noul`・実測 ~370ms）が高確信 Selectable と判定したら `decision: "continue"` で機械ブロックして `ask_question` 呼び出しを強制します（実機操作・ログイン・自由記述等の非選択待ちは高確信 `allow` で誤爆回避；API キー未設定・オフライン時は改善版決定論フォールバック；予算 `.stopdec1` ＆監査ログ `stop_hg_decisions.jsonl` は Phase-2 から完全分離）。
+3. **Phase-2（同一ターン `ask_question` 承認 & 次ターン文字承認 — `gemini-decision-1`）**: 同一ターン内の `ask_question` でユーザーが承認を選択した直後の再実行、または次ターンでの文字承認返信のいずれも、`GEMINI_API_KEY` が設定されていれば **`gemini-decision-1`**（4問 `noul`・約 300〜500 ms）で承認・スコープ一致・非難読化・非壊滅的を判定して直接 `allow`（キー未設定時は `force_ask` フォールバック；同一ターンを従来どおり `force_ask` 橋渡しにしたい場合は `AGY_HUMAN_GATE_IN_TURN_MODE=force_ask`、完全 `deny` は `AGY_HUMAN_GATE_FALLBACK=deny`）。
 4. **Phase-1.5（プロジェクト事前承認ポリシー台帳 — オプション）**: 特定プロジェクトで定常的に許可したい操作（例: マージ済み feature ブランチ・一時 worktree の片付け）をローカル台帳へ登録しておくと、1ターン目から `gemini-decision-1` がポリシーと照合して自動許可できます。
 
 ### ① `GEMINI_API_KEY` の設定（Phase-1.5 / Phase-2 有効化）
@@ -57,7 +57,7 @@ chmod 600 ~/.gemini/config/trusted_project_policies.json
 
 ## 3. 無人実行・バッチジョブ向けの `ask-question-guard` カスタマイズ
 
-`agy-harness` v2.0 の `guard_ask_question.py` は以下を自動遮断します：
+`agy-harness` v2.1 の `guard_ask_question.py` は以下を自動遮断します：
 - 環境変数 `AGY_UNATTENDED=1`
 - `USER_INPUT` を持たない Subagent / Swarm ワーカー
 - プロンプト先頭が `[AGY_UNATTENDED_JOB ...]` で始まる定期実行ジョブ
@@ -97,6 +97,8 @@ Antigravity のルールファイルには **1ファイルあたり 24,000 バ�
 |---|---|
 | `~/.gemini/config/allowed_domains.local.txt` | `guard_urls.py` のユーザー固有許可ドメイン（`allowed_domains.local.example.txt` をコピーして作成・1行1ドメイン・`install.py` 非上書き）。 |
 | `AGY_HUMAN_GATE_FALLBACK=deny` | `GEMINI_API_KEY` 未設定時の Phase-2 フォールバックを `force_ask` から完全 `deny` へ切替。 |
+| `AGY_HUMAN_GATE_IN_TURN_MODE=force_ask` | 同一ターン `ask_question` 承認後の挙動を `decision1` 自動通過（既定）から 1 クリック `force_ask`（または `deny`）へ切替。 |
+| `AGY_DISABLE_STOP_DECISION1=1` | `stop_selfreview.py` の `gemini-decision-1` 確率判定を無効化し、決定論フォールバックのみを使用。 |
 | `AGY_SKIP_STOP_MARKER_GATE=1` | `stop_selfreview.py` の完了マーカー引き止めのみスキップ（未追跡バイナリストーム検知は維持）。 |
 | `AGY_SKIP_SPLIT_BRAIN_GUARD=1` | `session_context.py` の複数 Hub 同時稼働警告を抑止。 |
 | `AGY_STATE_TTL_DAYS=14` | `~/.local/state/agy-harness/` 配下のフック状態ファイル GC 保持日数（既定 14 日）。 |

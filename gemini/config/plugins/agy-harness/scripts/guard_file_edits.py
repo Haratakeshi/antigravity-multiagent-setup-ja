@@ -10,16 +10,25 @@ import os
 import re
 import sys
 
+for _stream in (sys.stdin, sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure"):
+        try:
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 from _workspace_guard import (
     FORBIDDEN_WS_CHARS,
     SCRATCH_ROOT_RE,
+    is_abs_path,
     is_safe_scratch_target,
     is_safe_tmp_target,
     is_safe_workspace_target,
     is_valid_env_tmpdir,
+    norm_cmp_path,
     normalize_safe_workspace_roots,
     strip_leading_dotslash,
     validate_initial_cwd_in_workspace,
@@ -55,24 +64,28 @@ def _is_safe_delete_target(
     env_tmpdir: str,
     env_tmpdir_valid: bool,
 ) -> bool:
-    """Return True iff raw_path is a concrete safe path under /tmp, $TMPDIR, scratch, or active workspace."""
-    if not raw_path or any(c in FORBIDDEN_WS_CHARS for c in raw_path):
+    """Return True iff raw_path is a concrete safe path under /tmp, $TMPDIR/%TEMP%, scratch, or active workspace."""
+    if not raw_path:
         return False
-    if is_safe_tmp_target(raw_path):
+    cand_path = raw_path.replace("\\", "/") if (os.name == "nt" or re.match(r"^[A-Za-z]:\\", raw_path)) else raw_path
+    if any(c in FORBIDDEN_WS_CHARS for c in cand_path):
+        return False
+    if is_safe_tmp_target(cand_path):
         return True
-    if env_tmpdir_valid and env_tmpdir and raw_path.startswith(env_tmpdir + "/"):
-        if validate_rel_subpath_under_root(env_tmpdir, raw_path[len(env_tmpdir) + 1 :], allow_glob=False):
+    env_tmp_slash = env_tmpdir.replace("\\", "/").rstrip("/") if env_tmpdir else ""
+    if env_tmpdir_valid and env_tmp_slash and norm_cmp_path(cand_path).startswith(norm_cmp_path(env_tmp_slash) + "/"):
+        if validate_rel_subpath_under_root(env_tmpdir, cand_path[len(env_tmp_slash) + 1 :], allow_glob=False):
             return True
-    m_scr = SCRATCH_ROOT_RE.match(raw_path)
+    m_scr = SCRATCH_ROOT_RE.match(cand_path)
     if m_scr and m_scr.group(2) and is_safe_scratch_target(m_scr.group(1), m_scr.group(2)):
         return True
-    if raw_path.startswith("/"):
+    if is_abs_path(cand_path):
         return bool(
-            ws_roots and is_safe_workspace_target(raw_path, ws_roots, allow_glob=False, check_protected_anchors=True)
+            ws_roots and is_safe_workspace_target(cand_path, ws_roots, allow_glob=False, check_protected_anchors=True)
         )
-    if cwd_pair is None or raw_path.startswith(("~", "-", "$")) or raw_path in (".", "./"):
+    if cwd_pair is None or cand_path.startswith(("~", "-", "$")) or cand_path in (".", "./"):
         return False
-    clean = strip_leading_dotslash(raw_path)
+    clean = strip_leading_dotslash(cand_path)
     if not clean:
         return False
     ws_real, cwd_real = cwd_pair
@@ -212,7 +225,11 @@ def _extract_patch_paths(strings_list: list[str]) -> list[str]:
 # --- ファイル削除は /tmp・$TMPDIR・scratch・アクティブ workspacePaths 配下の安全対象のみ allow、他は非ブロッキング deny ---
 if re.search(r"delete|remove", tool_name, re.IGNORECASE):
     del_targets = _extract_delete_targets(tool_args)
-    raw_env_tmpdir = os.environ.get("TMPDIR", "").rstrip("/")
+    raw_env_tmpdir = (
+        os.environ.get("TMPDIR")
+        or (os.environ.get("TEMP") or os.environ.get("TMP") if os.name == "nt" else "")
+        or ""
+    ).rstrip("/\\")
     env_tmpdir_valid = is_valid_env_tmpdir(raw_env_tmpdir)
     cwd_pair = validate_initial_cwd_in_workspace(initial_cwd, ws_roots)
     if del_targets and all(

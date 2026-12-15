@@ -27,7 +27,7 @@
 
 ## 9. ツール実行高速化 (Fast-Path & Anti-Hang)
 - **9.1 単発コマンド**: `run_command` での未クォート複合演算子（`&&`, `||`, `;`, `|`）を避け、`git -C`・`pnpm --dir`・`uv --directory` と PATH 解決コマンド名を優先。
-- **9.2 並列バッチ**: 読取・検索に `run_command`（`ls`, `grep`, `cat`, `find`, `python3 -c` 等）を使わず、`read_file` / `edit_file` / `write_file` を 1 ターンに 5〜15 件並列発行。
+- **9.2 並列バッチ & `agy-batch` 骨格抽出**: 既知パス（15件以内）は `read_file`（`StartLine`/`EndLine` 併用）/`edit_file`/`write_file` を1ターン5〜15件並列発行（審査`0ms`）。未知ディレクトリ把握・横断検索・複数ファイルのシンボル骨格/部分抽出は全文読込を避け単発 `agy-batch {tree|outline|slice|search|pack}` でトークンを圧縮する。
 - **9.3 非対話・上限強制**: 非デーモン時は `WaitMsBeforeAsync: 10000` を優先し、テストは `vitest run --testTimeout=30000`・`playwright test --timeout=30000`・`jest --ci`・`pytest` 等の非対話上限付きで実行（先頭 `CI=true` 付与回避）。一時検証スクリプトにはハード上限（Python `faulthandler.dump_traceback_later(60, exit=True)` / Node `setTimeout(..., 60000).unref()`）を入れる。
 
 ## 10. 設定配置 & 11. agy-harness Hooks

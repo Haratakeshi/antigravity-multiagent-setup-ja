@@ -1,51 +1,19 @@
 ---
 name: second-opinion-lite
-description: Lightweight 3-subagent second opinion audit.
+description: Run zero-context-pollution Tier 1 diff or outbound message leak audit via single `second-opinion-lite` Flash subagent.
 ---
 
-# Second Opinion Lite (コンテキスト汚染ゼロ設計)
+# Second Opinion Lite（コンテキスト汚染ゼロ・軽量1体監査）
 
-このスキルの唯一の目的は「メイン会話のコンテキストを汚さずにセカンドオピニオンを得る」ことである。
-サブエージェントの生出力・総評・前置きをチャットや自分のコンテキストに取り込まないことが最優先。
-
-## 絶対原則
-
-1. サブエージェントは同時に**最大3体**。全件起動・追加起動は禁止。
-2. サブエージェントの応答は「構造化された指摘行」のみ受け取る。総評・解説・再掲は禁止。
-3. マージ結果はファイルに書き、チャットには**件数とファイルパスのみ**を出す。
-4. 修正→再レビューの反復は同一スレッドで**1回まで**。それ以上はユーザーに新スレッドを提案する。
-5. タイマーの多段管理はしない。応答が返らないサブエージェントは1回の待機後 `status: timeout` として切り捨てる。
+メイン会話のコンテキストを汚さずに、実装差分（Tier 1 出口ゲート）または社外向け納品物・対外文面（`GEMINI.md §2.4` 社内固有情報漏洩クロスチェック）を高速監査する手順です。プロンプト正本（SSOT）は `~/.gemini/config/plugins/multi-agent-kit/agents/second-opinion-lite.md` にあります。
 
 ## 手順
 
-### 1. 対象の抽出
-- `git diff HEAD` (または指定された対象) を取得し、API キー等の機密情報を `[REDACTED]` にマスクして一時ファイルに保存する。
-
-### 2. レビュアーの選定 (最大3体)
-- `second-opinion-lite` サブエージェント単体起動、または以下の最大3体を選定する:
-  - **correctness-reviewer** / `domain-logic-reviewer` (常時): 仕様適合・ロジック・境界値・エッジケース。
-  - **security-reviewer** / `security-vulnerability-reviewer` (差分が認証・認可・入力処理・秘密情報・外部通信に触れる場合のみ)。
-  - **qa-reviewer** / `test-integrity-reviewer` (差分にテストコードの変更を含む場合のみ): テストの偽陽性/偽陰性、期待値ハードコーディング、skip/only、カバレッジの穴。
-- **社外提出物・対外文面・OSS公開前の漏洩クロスチェック (`GEMINI.md §2.4`)**: 対象物と「提出先・想定読者」のみを渡すクリーンルーム入力で `second-opinion-lite` 1体を起動し、無関係プロジェクト/コードネーム/個人名/ローカルパス/社内URL/非公開KPI/AIツール名混入を検査する（Tier 0 省略対象外）。
-- 上記に該当しない場合は `second-opinion-lite` 1体のみでよい。
-
-### 3. サブエージェントへの指示テンプレート
-各サブエージェントの指示には必ず以下を含める:
-
-    あなたは読み取り専用のレビュアーです。変更系・コマンド実行ツールは使用禁止。
-    対象: <一時ファイルの絶対パス>
-    出力規則 (厳守):
-    - 指摘は最大8件。1件につき1行。形式: [LEVEL] file:line 指摘内容 (修正案は20語以内)
-    - LEVEL は CRITICAL / WARNING のみ。INFO・改善提案・総評・前置き・挨拶は出力禁止。
-    - 指摘が0件なら「NO_FINDINGS」の1語のみを出力する。
-
-### 4. マージとレポート
-- file:line が一致する指摘は統合し、LEVEL は高い方を採用する。
-- レポートは `second_opinion_report.md` としてアーティファクトディレクトリに書く。
-- チャットへの出力は次の2行のみ:
-  `CRITICAL n件 / WARNING m件 (timeout: <ロール名> ※あれば)`
-  `レポート: <絶対パス>`
-
-### 5. 修正の適用
-- CRITICAL は修正する。WARNING の採否はユーザーに確認する。
-- 修正後の再レビューは1回まで。それでも CRITICAL が残る場合は、残件を列挙して新スレッドでの継続を提案する。
+1. **クリーンルーム入力の用意（思考経緯・言い訳は渡さない）**:
+   - **コード実装差分の場合**: `agy-batch pack <changed_files...> --include-git-diff --out /tmp/so_bundle_<タスク名>.md`（Windows は `--out "%TEMP%\so_bundle_<タスク名>.md"`）で機密自動マスク済みバンドルを作成する（または対象ファイル絶対パス＋不変条件仕様のみを列挙）。
+   - **社外提出物・対外文面（`§2.4`）の場合**: 「提出先・想定読者」と「対象文面/ファイルパス」のみを用意する。
+2. **単一サブエージェント起動（1体のみ・3体多重起動はしない）**:
+   - `invoke_subagent(TypeName="second-opinion-lite", Role="Clean-Room Second Opinion Auditor", Model="flash", Prompt="...")` を1体起動する。
+3. **結果の反映**:
+   - サブエージェントは自身の artifact ディレクトリへ詳細レポートを書き出し、親へは `CRITICAL: n件 / WARNING: m件` と `file://` パス（または `[CLEAN]` 1行）のみを返す。
+   - `CRITICAL` は実コード・原文と照合（`§3.4`）のうえ修正し、修正後の再確認は最大1回までとする（単一ファイル25行未満の軽微手直しは再監査不要）。

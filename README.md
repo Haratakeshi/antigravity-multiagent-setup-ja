@@ -2,9 +2,9 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![PRs: Not Accepted (Fork Friendly)](https://img.shields.io/badge/PRs-Not%20Accepted%20(Fork%20Friendly)-orange.svg)](./CONTRIBUTING.md)
-[![Antigravity: v2.33+ Ready](https://img.shields.io/badge/Google%20Antigravity-v2.0%20Lightweight%20Core-4285F4.svg)](#-v20-メジャーアップデート-常駐ルール75圧縮--人間参加型ガバナンス--実運用リファレンス事例)
+[![Antigravity: v2.33+ Ready](https://img.shields.io/badge/Google%20Antigravity-v2.1%20Cross--Platform%20Core-4285F4.svg)](#-v21-アップデート-強制-ask_question--gemini-decision-1-確率検知--agy-batch--windows-1011-フル対応)
 
-Google **Antigravity** 上で、**公式ベストプラクティス準拠の軽量常駐設計（常駐ルール `約 16KB`（20KB 予算内）＋ 条件発火 `trigger: model_decision` ＋ 専門レビュアー20体オンデマンド化）**、**推論の自己監視（Internal-First PAC・前提検証・確信度校正・軽量規律 §0.8）**、**機械的ガードレール（ワークスペース/`.worktrees` 対応 `rm`・非ブロッキング Human Gate × Phase-1.5 事前承認台帳 × Stage A `ask_question` 橋渡し × `ask-question-guard` × `SessionStart` Split-Brain 検知）**、**3ティア適応型要件定義（`grill-me` Lite 4-step 既定）**、および **Dual High Advisor（最新内蔵 Claude Opus High × Gemini 4 Carbon High）とモデル適応オーケストレーション** を即座に再現するための汎用セットアップ集 ＆ 実運用リファレンスです。
+Google **Antigravity** 上で、**公式ベストプラクティス準拠の軽量常駐設計（常駐ルール `約 17KB`（20KB 予算内）＋ 条件発火 `trigger: model_decision` ＋ 専門レビュアー20体オンデマンド化）**、**推論の自己監視（Internal-First PAC・前提検証・確信度校正・軽量規律 §0.8）**、**機械的ガードレール（強制 `ask_question` × `gemini-decision-1` 3バンド確率検知・Phase-1.5 事前承認台帳 × Phase-2 `ask_question` 直接自動通過 × `ask-question-guard` × `SessionStart` Split-Brain 検知）**、**多ファイル探索 70〜95% トークン圧縮 CLI（`agy-batch`）**、**3ティア適応型要件定義（`grill-me` Lite 4-step 既定）**、および **Dual High Advisor（最新内蔵 Claude Opus High × Gemini 4 Carbon High）とモデル適応オーケストレーション** を **macOS / Linux / Windows 10・11** のいずれでも即座に再現するための汎用セットアップ集 ＆ 実運用リファレンスです。
 
 > [!NOTE]
 > **📖 オープン公開ポリシー（閲覧・利用・Fork 自由 / PR 受付なし）**
@@ -12,19 +12,66 @@ Google **Antigravity** 上で、**公式ベストプラクティス準拠の軽�
 
 ---
 
-## 🆕 v2.0 メジャーアップデート: 常駐ルール75%圧縮 × 人間参加型ガバナンス × 実運用リファレンス事例
+## 🆕 v2.1 アップデート: 強制 `ask_question` × `gemini-decision-1` 確率検知 × `agy-batch` × Windows 10/11 フル対応
+
+v2.0 の軽量コア設計（常駐ルール `< 20KB`）を維持したまま、実運用で判明した 5 つのボトルネックを解消し、**Windows 10/11 環境でもそのまま完全動作**するよう強化しました：
+
+1. **強制 `ask_question` ガバナンス × `gemini-decision-1` 3バンド確率検知（`stop_selfreview.py` + `GEMINI.md`）**:
+   - 対話セッション（通常の対話型 Sidecar / Remote MCP 含む）で `pending_human_review` の残課題が「選択可能な項目のみ（Yes/No・複数案・方針選択・実行承認可否）」のとき、**テキスト出力のみで終了することを禁止し `Stop` Hook で機械ブロック**。
+   - 通常ターンは **`0ms / 0 API call`**（遅延 import ファストパス）。未解決 `pending_human_review`（`<!-- GOAL_COMPLETE -->` 誤併記含む）停止時のみ **`gemini-decision-1`（直交 3 問 `noul`・実測 ~370ms・予算 `.stopdec1`＆ログ `stop_hg_decisions.jsonl` 完全分離）** で 3 バンド判定し、高確信 Selectable → 強制 `continue`、高確信 Non-Selectable/Resolved（実機手順・自由記述・ログイン待ち等）→ 即 `allow`、グレーゾーン／オフライン／鍵未設定時 → 改善版決定論フォールバック。
+   - ターン序盤 `ask_question` → 実質作業 → 終盤 Human Gate の状態遷移（`asked_since_last_action`）、`Other` 回答後の非ループ保証、`ArtifactMetadata.RequestFeedback: true` 構造検知を実装。
+2. **Phase-2 同一ターン `ask_question` 承認の `gemini-decision-1` 直接自動通過（`_human_gate_decision.py`）**:
+   - 旧 v2.0 の Stage A（`force_ask` 橋渡し）から進化し、同一ターン内の `ask_question` で承認を選択した直後のコマンド実行も **`gemini-decision-1` で直接 `allow`（`in_turn_ask_auto_allow`）** できるようになりました（従来挙動へ戻す場合は `AGY_HUMAN_GATE_IN_TURN_MODE=force_ask`）。
+3. **トークン 70〜95% 圧縮バッチ CLI `agy-batch` ＆ `batch-context` スキル**:
+   - `agy-harness/scripts/agy_batch.py`（標準ライブラリのみ・外部依存ゼロ）と `batch-context` スキルを同梱。`tree` / `outline`（Python AST + TS/JS/Go/Rust/MD） / `slice`（行範囲・`#Symbol`） / `search` / `pack`（機密マスク＋パストラバーサル/symlink 遮断）で大量ファイル探索を圧縮。
+   - `install.py` が macOS/Linux へ `~/.local/bin/agy-batch`、**Windows へ `%USERPROFILE%\.local\bin\agy-batch.cmd`** を自動配置。
+4. **旧ツール名 35 件根絶 ＆ `flash-investigator` サンドボックス探索バグ修正**:
+   - 全エージェント・専門レビュアー20体・スキルから旧ツール名（`view_file`/`grep_search`/`list_dir`/`write_to_file`/`replace_file_content`）を完全撤去し、現行 `read_file`/`edit_file`/`write_file`＋`agy-batch` へ統一。
+   - `flash-investigator` へ `commandExecutionPolicy: sandbox` ＋ `run_command` を付与してディレクトリ探索不能バグを解消し、`planning-advisor` の詳細テンプレートを `references/` へ分離、`plugin.json` を最新スキーマへ正規化。
+5. **Windows 10/11 フル対応**:
+   - 全 Python フック・`agy_batch.py`・`install.py`・`uninstall.py`・`verify.py` に **UTF-8 `reconfigure`** を組み込み、日本語 Windows（`cp932`）での JSON 出力クラッシュを根治。
+   - `install.py` が **Windows Store の `WindowsApps\python3.exe` スタブを自動検出・回避**し、実働する `python -X utf8`（または `py -3 -X utf8`）へ `hooks.json` を自動書き換え。
+   - `session_context.py` のプロセス生存確認を Windows 向け Win32 API（`OpenProcess` / `GetExitCodeProcess`）対応にし、`agy_batch.py pack` で `%TEMP%` をネイティブ許可。
+
+---
+
+## 🪟 Windows 10 / 11 クイックスタート（PowerShell）
+
+Python 3.9+（[python.org](https://www.python.org/) または `winget install Python.Python.3.12`）と Git があればそのまま導入できます（外部 Python パッケージ不要）：
+
+```powershell
+git clone https://github.com/Haratakeshi/antigravity-multiagent-setup-ja.git
+cd antigravity-multiagent-setup-ja
+
+# 1. 環境診断（WindowsApps スタブ回避済みの Python ランナー・Node・pnpm・uv を自動検出）
+python scripts\install.py --check
+
+# 2. インストール実行（hooks.json を自動で実働 `python -X utf8` へ書換・agy-batch.cmd 自動生成）
+python scripts\install.py
+
+# 3. 自己検証（全 Hook・agy-batch・Windows 互換・往復ロールバック検証）
+python scripts\verify.py
+```
+
+- **`agy-batch` をコマンド名だけで呼ぶ場合**: `%USERPROFILE%\.local\bin` をユーザー環境変数 `PATH` に追加してください（未追加でも `python "%USERPROFILE%\.gemini\config\plugins\agy-harness\scripts\agy_batch.py"` で利用可能）。
+- **推奨ツール（任意）**: `winget install pnpm.pnpm astral-sh.uv OpenJS.NodeJS.LTS`
+- **`gemini-decision-1`（強制 `ask_question` 確率判定・Phase-1.5/2 自動承認）を使う場合**: `%USERPROFILE%\.gemini\.env` に `GEMINI_API_KEY="YOUR_KEY"` を記載（未設定でも安全な決定論フォールバック／`force_ask` でそのまま動作します）。
+
+---
+
+## 📦 v2.0 からの主な基盤構成（常駐ルール75%圧縮 × 人間参加型ガバナンス）
 
 公開初期（v1.x）から大量の運用改善を経て、Antigravity の使い方と設計そのものが大きく進化しました。v2.0 では「ルールやエージェントを増やすほどシステムプロンプト予算（`defaultRulesBudget`）を圧迫して性能と速度が落ちる」という実測課題を踏まえ、**「立ち回りは軽量に、契約は厳密に（`GEMINI.md §0.8`）」** へ抜本再設計しました：
 
 1. **常駐ルール 75% 圧縮 ＆ オンデマンド化（`defaultRulesBudget` 超過・`GEMINI.md` 自動追放の根治）**:
-   - 常駐ルールを **`GEMINI.md`（§0〜§2）・`agy-harness/rules/AGENTS.md`（§4〜§11）・`claude-orchestrator-kit/rules/AGENTS.md`** の3本・**合計 約 16KB** へ圧縮（`verify.py` で `< 20KB` 予算を機械監視）。
+   - 常駐ルールを **`GEMINI.md`（§0〜§2）・`agy-harness/rules/AGENTS.md`（§4〜§11）・`claude-orchestrator-kit/rules/AGENTS.md`** の3本・**合計 約 17KB** へ圧縮（`verify.py` で `< 20KB` 予算を機械監視）。
    - ドメイン特化ルール（`multi-agent-kit/rules/audit-independence.md`, `multi-axis-investigation-kit/rules/multi-axis-investigation.md`）を YAML frontmatter **`trigger: model_decision`** による条件発火へ移行。
    - `multi-agent-kit` の専門レビュアー20体を `agents/` 常駐から **`skills/multi-agent-opinion/references/reviewers/*.md`** へ移管し、常駐コア4体＋必要時のみ `define_subagent` で動的ロードする構成へ刷新。
    - `agy-harness` の `session-grounding` フックを `PreInvocation` → **`SessionStart`** へ移行し、毎ターンの Python 起動コストを削減しつつ **Split-Brain Multi-Hub 検知** を追加。
 2. **提案型 `ask_question` × `ask-question-guard` × Phase-1.5 プロジェクト事前承認ポリシー**:
    - 対話メインの Human Gate（`[DEFER_HUMAN_GATE]` 集約含む）は提示と同一ステップで **`ask_question` を1ターン1回** 呼ぶ運用へ統合（Ask しない 5 除外を明文化）。一方、Subagent / Swarm ワーカー / 無人バッチ環境（`AGY_UNATTENDED=1`・`[AGY_UNATTENDED_JOB]`・`AGY_UNATTENDED_PROMPT_PATTERNS`）では新設の **`ask-question-guard`**（`guard_ask_question.py`）が `ask_question` を機械遮断し、`guard_urls.py` も無人時は非ブロッキング `deny` へ切替。
    - **`trusted_project_policies.json`（Phase-1.5）**: プロジェクト単位で事前承認した定常クリーンアップ等を `gemini-decision-1` で1ターン目から安全判定（SHA-256 固定ルールファイル検証＋ポリシー台帳の自己改変防御＋テンプレート `trusted_project_policies.example.json` 同梱）。
-   - **Stage A 同一ターン `ask_question` 橋渡し**: `ask_question` で承認を選んだ直後の再実行を `force_ask` で滑らかに橋渡し（次ターン文字承認は引き続き Phase-2 `gemini-decision-1` 自動通過）。
+   - **Phase-2 同一ターン `ask_question` 直接自動通過**: `ask_question` で承認を選択した直後のコマンド実行も `gemini-decision-1` で直接自動通過（次ターン文字承認も同様に Phase-2 検証；従来どおり 1 クリック確認にしたい場合は `AGY_HUMAN_GATE_IN_TURN_MODE=force_ask`）。
 3. **Dual High Advisor 既定・Advisor 相談自走・3ティア適応型 `grill-me`**:
    - **`planning-advisor`**: 着手前の横断設計助言を **Dual High（最新内蔵 `Claude Opus High` × `Gemini 4 Carbon High` 並列）** 既定へ昇格し、片系 429 / 残 `0%` 時は生存側 1 本へ自動縮退。さらに「Advisor と相談しながら進めて」依頼時に途中 Ask なしで推奨設定＋指摘自律解消（最大2R）→ 実装・検証・出口監査まで完走する **§4 Advisor 相談自走プロトコル** を追加。
    - **`grill-me` / `grilling`**: 一律9ステップの過剰コストを解消し、変更規模とリスクに応じた **3ティア（Tier S: Lite 4-step 既定 / Tier M: Standard 6-step / Tier L: Deep 9-step）** へ刷新（`grilling` は9行の軽量エイリアスへ統合）。
@@ -96,7 +143,7 @@ python3 scripts/install.py --with-claude-skills
 
 ```mermaid
 flowchart TB
-    subgraph L1["1. 軽量常駐コア (約 16KB / defaultRulesBudget 準拠)"]
+    subgraph L1["1. 軽量常駐コア (約 17KB / defaultRulesBudget 準拠)"]
         G["~/.gemini/GEMINI.md (§0〜§2)\nPAC・前提検証・軽量規律§0.8・Human Gate・§2.4漏洩検査"]
         AHR["agy-harness/rules/AGENTS.md (§4〜§11)\n実装・供給網・Fast-Path・Hooks概要"]
         COR["claude-orchestrator-kit/rules/AGENTS.md\n損益分岐点分業・Dual Advisor・バックオフ監視"]
@@ -109,7 +156,7 @@ flowchart TB
     end
 
     subgraph L3["3. 機械的ガードレール (agy-harness 6 Hooks + Smart Exit Gate)"]
-        CG["command-guard & test-integrity-guard\nワークスペースrm許容・台帳改ざん防御・Phase-1.5/2 & Stage A"]
+        CG["command-guard & test-integrity-guard\nワークスペースrm許容・台帳改ざん防御・Phase-1.5/2 Decision-1"]
         AQ["ask-question-guard & trust-boundary-guard\n無人/Subagent 誤停止・ハング防止"]
         SG["SessionStart grounding & Smart Stop Gates\nSplit-Brain 検知・証拠ゲート・ネストself変更追跡"]
     end
@@ -134,7 +181,7 @@ flowchart TB
 
 | プラグイン名 | ルール発火 | 役割・主な機能 | 同梱スキル / サブエージェント |
 |---|---|---|---|
-| **`agy-harness`** | 常駐 (`AGENTS.md`) | 実装・安全規律（§4〜§11）＋ 6種の機械的 Lifecycle Hooks（Phase-1.5/2 & Stage A Human Gate、`ask-question-guard`、`SessionStart` Split-Brain 検知、スマート完了ゲート） | `second-opinion-lite` スキル ＋ 6 Hooks（`guard_commands`, `guard_file_edits`, `guard_urls`, `guard_ask_question`, `session_context`, `stop_selfreview` ＋ `_workspace_guard`, `_human_gate_decision`） |
+| **`agy-harness`** | 常駐 (`AGENTS.md`) | 実装・安全規律（§4〜§11）＋ 6種のクロスプラットフォーム Lifecycle Hooks（強制 `ask_question` × `gemini-decision-1` 3バンド検知、Phase-1.5/2 Human Gate、`ask-question-guard`、`SessionStart` Win32/POSIX Split-Brain 検知）＋ `agy-batch` CLI | `batch-context`, `second-opinion-lite` スキル ＋ `agy_batch.py` ＋ 6 Hooks（`guard_commands`, `guard_file_edits`, `guard_urls`, `guard_ask_question`, `session_context`, `stop_selfreview` ＋ `_workspace_guard`, `_human_gate_decision`） |
 | **`multi-agent-kit`** | 条件発火 (`trigger: model_decision`) | 監査独立性規律（§3）＋ Tier 0〜3 リスク比例 3-Strike PDCA パイプライン ＋ Lane 2 Swarm 動的モデル解決パネル | スキル: `multi-agent-opinion`, `mindfulness`, `visual-verification-loop`<br>常駐コア4体（`multi-agent-opinion`, `mindfulness-inspector`, `planning-advisor`, `second-opinion-lite`）＋ オンデマンド専門レビュアー20体（`references/reviewers/*.md`） |
 | **`multi-axis-investigation-kit`** | 条件発火 (`trigger: model_decision`) | 認知的閉鎖を防ぐ直交多軸探索・内外両面観測・リフレーミング自己検知 | スキル: `multi-axis-investigation` |
 | **`claude-orchestrator-kit`** | 常駐 (`AGENTS.md`) | 委譲損益分岐点・並列バッチ・適応型バックオフ監視（`180s → 600s → 1800s`）・Dual High Advisor ＆ 内蔵 Opus 軍師 | スキル: `planning-advisor`（Dual High 既定・429自動縮退・§4 相談自走）, `ask-opus`, `claude-exit-review`, `ask-fable`（Human明示＋商用API限定）<br>サブエージェント6体: `carbon-verifier`, `senior-architect-advisor`, `flash-runner`, `flash-implementer`, `flash-investigator`, `flash-e2e-verifier` |
@@ -166,7 +213,7 @@ flowchart TB
 
 ## 🧪 リポジトリの自己検証
 
-ルール単体 `< 24,000B`・常駐ルール合計 `< 20,000B` チェック、個人情報・固有パス・プライベート語句のゼロ件スキャン、JSON / YAML frontmatter / Python / Node 構文チェック、全6種 Hook（Phase-1.5 / Stage A / `ask-question-guard` / Split-Brain / `process-review-gate` 含む）スモークテスト、および隔離ディレクトリへのインストール＆アンインストール往復テストを1コマンドで実行できます：
+ルール単体 `< 24,000B`・常駐ルール合計 `< 20,000B` チェック、個人情報・固有パス・プライベート語句のゼロ件スキャン、JSON / YAML frontmatter / Python / Node 構文チェック、全6種 Hook（Phase-1.5 / Phase-2 同一ターン `ask_question` / 強制 `ask_question` Stop + `gemini-decision-1` 3バンド / `ask-question-guard` / Split-Brain / `process-review-gate` 含む）スモークテスト、および隔離ディレクトリへのインストール＆アンインストール往復テストを1コマンドで実行できます：
 
 ```bash
 python3 scripts/verify.py

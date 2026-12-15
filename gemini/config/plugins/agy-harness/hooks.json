@@ -55,7 +55,7 @@
       {
         "type": "command",
         "command": "python3 ./scripts/stop_selfreview.py",
-        "timeout": 10
+        "timeout": 15
       }
     ]
   },

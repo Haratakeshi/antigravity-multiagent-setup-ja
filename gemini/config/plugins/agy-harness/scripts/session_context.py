@@ -13,6 +13,13 @@ import sys
 import time
 from typing import Callable
 
+for _stream in (sys.stdin, sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure"):
+        try:
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
 GC_INTERVAL_SEC = 86400
 DEFAULT_TTL_DAYS = 14
 DEFAULT_DAEMON_DIR = os.path.expanduser("~/.gemini/antigravity/daemon")
@@ -22,6 +29,38 @@ HUB_FILE_RE = re.compile(r"^hub_\d+\.json$")
 def _is_pid_alive(pid: int) -> bool:
     if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
         return False
+    if os.name == "nt":
+        if pid > 0xFFFFFFFF:
+            return False
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            open_proc = kernel32.OpenProcess
+            open_proc.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            open_proc.restype = wintypes.HANDLE
+            get_exit = kernel32.GetExitCodeProcess
+            get_exit.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+            get_exit.restype = wintypes.BOOL
+            close_handle = kernel32.CloseHandle
+            close_handle.argtypes = [wintypes.HANDLE]
+            close_handle.restype = wintypes.BOOL
+
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            STILL_ACTIVE = 259
+            handle = open_proc(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+            if not handle:
+                return ctypes.get_last_error() == 5  # ERROR_ACCESS_DENIED -> process exists
+            try:
+                exit_code = wintypes.DWORD(0)
+                if get_exit(handle, ctypes.byref(exit_code)):
+                    return exit_code.value == STILL_ACTIVE
+                return True
+            finally:
+                close_handle(handle)
+        except Exception:
+            return False
     try:
         os.kill(pid, 0)
         return True
@@ -110,6 +149,7 @@ def prune_stale_state(target_dir: str) -> None:
                         ".hgturn",
                         ".hgp15",
                         ".hgask",
+                        ".stopdec1",
                     )
                 ):
                     continue
@@ -141,7 +181,7 @@ def main() -> None:
         emit({})
 
     state_dir = os.path.join(
-        os.environ.get("XDG_STATE_HOME", os.path.expanduser("~/.local/state")),
+        os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"),
         "agy-harness",
     )
     try:

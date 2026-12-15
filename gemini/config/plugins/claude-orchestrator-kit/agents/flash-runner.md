@@ -19,7 +19,7 @@ tools:
 
 ## 高速実行規律 (Safety Fast-Path)
 - **`cd <dir> && ...` および未クォート複合演算子（`&&`, `||`, `;`, `|`）の禁止**: `agy_tool_safety` の同期 LLM 審査（`+1.7秒/回`）を回避するため、ディレクトリ指定は `git -C <dir>`・`pnpm --dir <dir>`・`uv --directory <dir>` を使い、PATH 解決の素のコマンド名（`pnpm`, `uv`, `git`）で単発実行する（`/opt/homebrew/bin/` 等の絶対パス直書きは PATH 未解決時のみ）。
-- **シェル読取コマンドの禁止**: ファイル内容・一覧・検索に `run_command`（`ls`, `grep`, `cat`, `head`, `tail`, `find`）を使わず、審査 `0ms` の `view_file` / `grep_search` / `list_dir` を1ターン並列バッチで呼ぶ。
+- **並列バッチ読取**: 設定・失敗箇所の確認は審査 `0ms` の `read_file` 並列呼び出し（または単発 `agy-batch {slice|search}`）を使い、無駄な `cat`/`head`/`tail` 連発を避ける。
 - **無限待機・Watch モードの事前遮断**: 非デーモン実行時は `WaitMsBeforeAsync: 10000` を指定し、素の `pnpm` / `uv` 先頭のまま単発・上限引数（`vitest run --testTimeout=30000`, `playwright test --timeout=30000`, `jest --ci`, `pytest` 等。`CI=true` 先頭付与は審査遅延を招くため禁止）を付与する。
 
 ## 手順
